@@ -7,6 +7,28 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.0.10] — 2026-10-20
+
+### Added
+
+- DOM `text()`: italic faces (`DomFontSource.style`), `text-transform`
+  (uppercase, lowercase, capitalize across inline boundaries), translucent
+  text colour and ancestor opacity folded into text and box alpha.
+- Font faces resolve by CSS Fonts 4 weight matching (`matchFontWeight`), so
+  `<strong>` at 700 draws with a 600 face like the browser does.
+- MSDF glyphs `setPaint(color?, alpha?)`: fades and tints without a rebuild;
+  the DOM layer uses it for paint-only changes.
+
+### Fixed
+
+- DOM text baselines match native text to the device pixel: the ascent is
+  measured at the device size (Blink rounds metrics after the device scale
+  factor) and baselines snap to device pixels.
+- Colours in any CSS syntax (`oklab()`, `color-mix()`, …) resolve through a
+  1×1 canvas instead of failing with "Text color could not be read".
+- Items request a frame only when a uniform actually changes: an idle DOM
+  layer no longer renders every frame.
+
 ## [0.0.9] — 2026-10-20
 
 ### Added
