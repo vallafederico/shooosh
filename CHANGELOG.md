@@ -24,6 +24,10 @@ Versions follow [SemVer](https://semver.org/).
   than the browser's own text at 1×.
 - DOM text on WebGL2 no longer renders ~5% lighter than on WebGPU (the
   canvas MSAA resolve thinned the glyphs).
+- DOM bindings stay on the GPU through restyles (class toggles while
+  scrolling, resizes, fades): the native paint shown for the style read is
+  hidden again for unchanged bindings, on screen or off, instead of only
+  once each draws again on screen.
 
 ## [0.0.10] — 2026-10-20
 

@@ -206,8 +206,12 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     // Keep ready GPU resources when the relative glyph layout/paint is identical.
     const textKey = JSON.stringify([paintKey, packed.boxAspect, groups.map(g => [...g.glyphData])]);
     e.textDirty = false;
+    // The glyphs stay current in both early returns: the DOM's paint, shown
+    // for the restyle's read, goes back to hidden (on screen or not).
+    const ready = () => { if (e.state === "active") { e.paint.hide(); e.ownStyle = e.el.style.cssText; } };
     if (e.glyphs.length && e.textKey === textKey) {
       for (const g of e.glyphs) g.setPaint(e.text.color, e.text.alpha);
+      ready();
       return;
     }
     // Reflow changes instance data, not the shader or atlas. Retain the ready
@@ -218,6 +222,7 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
         e.glyphs[index]!.setPaint(e.text!.color, e.text!.alpha);
       });
       e.textKey = textKey;
+      ready();
       return;
     }
     clearGlyphs(e);
@@ -243,7 +248,15 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
         layer: 10 + e.order,
       }));
     }
-
+    // Off screen, the glyphs only draw once scrolled in; the page already
+    // shows nothing there, so hand the element to the GPU now (atlas and
+    // pipeline are loaded: it draws the frame it enters).
+    const r = e.geometry.rect;
+    const offscreen = r.top >= canvasRect.top + canvasRect.height || r.top + r.height <= canvasRect.top ||
+      r.left >= canvasRect.left + canvasRect.width || r.left + r.width <= canvasRect.left;
+    if (offscreen && e.glyphs.length === groups.length && canvasRect.height > 0) {
+      e.paint.hide(); e.ownStyle = e.el.style.cssText; setState(e, "active");
+    }
   };
   const attach = (e: Entry) => {
     if (e.kind === "text") { attachText(e); return; }
@@ -346,6 +359,11 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     dirty = false;
     const styles = new Map<Element, CSSStyleDeclaration>();
     const current = [...entries.values()];
+    // Restyling reads the DOM's own paint, so active bindings show it for the
+    // read and hide it again after (below): unchanged ones stay on the GPU
+    // whether or not they are on screen this frame.
+    const wasActive = restyle ? current.filter(e => e.state === "active" && e.kind !== "bind") : [];
+    const rebuilt = new Set<Entry>();
     if (restyle) for (const e of current) restore(e);
     const ordered = restyle ? orderDomPaint(current, styles) : current.sort((a, b) => a.order - b.order);
     const measurements = new Measurements();
@@ -372,7 +390,7 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
         // Box fill and radii reach the shader through setUni below; the item stays.
       }
       e.geometry = e.tracker.read(scroll, measurements, moving);
-      if (e.order !== index) { e.order = index; actions.push(() => { e.item?.destroy(); e.item = null; clearGlyphs(e); }); }
+      if (e.order !== index) { e.order = index; rebuilt.add(e); actions.push(() => { e.item?.destroy(); e.item = null; clearGlyphs(e); }); }
       if (e.kind === "box" && e.box && e.item) e.item.setUni(boxUni(e.box, e.geometry.rect));
       if (e.kind === "media") {
         const img = e.el as HTMLImageElement;
@@ -385,6 +403,10 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
       actions.push(() => attach(e));
     });
     rectReads = measurements.reads;
+    for (const e of wasActive) {
+      if (!e.supported || rebuilt.has(e) || !e.el.isConnected || e.kind === "text" && e.textDirty) continue;
+      e.paint.hide(); e.ownStyle = e.el.style.cssText;
+    }
     for (const action of actions) action();
     if (moving) engine.requestFrame();
   }, { layer: -Number.MAX_VALUE });
