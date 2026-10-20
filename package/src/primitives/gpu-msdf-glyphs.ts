@@ -86,16 +86,29 @@ fn median3(c: vec3f) -> f32 {
   return max(min(c.r, c.g), min(max(c.r, c.g), c.b));
 }
 
+// Coverage of one quarter of the pixel: a half-pixel ramp around the edge.
+fn quarter(uv: vec2f, pxRange: f32) -> f32 {
+  let sd = median3(textureSample(uTexture, uSampler, uv).rgb) - 0.5;
+  return clamp(sd * pxRange * 2.0 + 0.5, 0.0, 1.0);
+}
+
 @fragment
 fn fsEntry(in: VsOut) -> @location(0) vec4f {
-  let msd = textureSample(uTexture, uSampler, in.atlasUv).rgb;
-  let sd = median3(msd) - 0.5;
-
   // Derivatives measure actual framebuffer pixels, including device pixel ratio.
   let unitRange = vec2f(uUni.params.y) / vec2f(textureDimensions(uTexture));
   let screenTexSize = vec2f(1.0) / max(fwidth(in.atlasUv), vec2f(0.000001));
   let screenPxRange = max(0.5 * dot(unitRange, screenTexSize), 1.0);
-  let alpha = clamp(sd * screenPxRange + 0.5, 0.0, 1.0) * uUni.color.w;
+  // Four rotated-grid samples: one 1px ramp over-darkens strokes thinner
+  // than a pixel (both edges in one pixel); quarters box-filter them like
+  // the browser's rasterizer does.
+  let dx = dpdx(in.atlasUv);
+  let dy = dpdy(in.atlasUv);
+  let alpha = 0.25 * (
+    quarter(in.atlasUv - 0.125 * dx - 0.375 * dy, screenPxRange) +
+    quarter(in.atlasUv + 0.375 * dx - 0.125 * dy, screenPxRange) +
+    quarter(in.atlasUv + 0.125 * dx + 0.375 * dy, screenPxRange) +
+    quarter(in.atlasUv - 0.375 * dx + 0.125 * dy, screenPxRange)
+  ) * uUni.color.w;
   return vec4f(uUni.color.rgb * alpha, alpha);
 }
 `;

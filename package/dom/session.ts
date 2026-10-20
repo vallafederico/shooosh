@@ -85,7 +85,7 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
   const root = options.root ?? document.body;
   const owned = !options.engine;
   let engine: WebGLEngine;
-  try { engine = options.engine ?? await createEngine(options.canvas!, { backend: options.backend, dpr: options.dpr ?? { max: 2 }, clearColor: { a: 0 } }); }
+  try { engine = options.engine ?? await createEngine(options.canvas!, { backend: options.backend, dpr: options.dpr ?? { max: 2 }, clearColor: { a: 0 }, antialias: false }); }
   catch (error) { options.onError?.({ element: null, error }); return null; }
   const canvas = engine.canvas;
   const entries = new Map<HTMLElement, Entry>();

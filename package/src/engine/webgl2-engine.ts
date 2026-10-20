@@ -40,7 +40,7 @@ export function createWebGl2Engine(
 ): WebGLEngine {
   const gl = canvas.getContext("webgl2", {
     alpha: true,
-    antialias: true,
+    antialias: options.antialias ?? true,
     depth: true,
     stencil: false,
     premultipliedAlpha: true,

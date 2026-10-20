@@ -120,15 +120,28 @@ out vec4 outColor;
 
 float median3(vec3 c) { return max(min(c.r, c.g), min(max(c.r, c.g), c.b)); }
 
-void main() {
-  vec3 s = texture(uTexture, vAtlasUv).rgb;
-  float sd = median3(s) - 0.5;
+// Coverage of one quarter of the pixel: a half-pixel ramp around the edge.
+float quarter(vec2 uv, float pxRange) {
+  float sd = median3(texture(uTexture, uv).rgb) - 0.5;
+  return clamp(sd * pxRange * 2.0 + 0.5, 0.0, 1.0);
+}
 
+void main() {
   // Derivatives measure actual framebuffer pixels, including device pixel ratio.
   vec2 unitRange = vec2(uDistanceRange) / vec2(textureSize(uTexture, 0));
   vec2 screenTexSize = 1.0 / max(fwidth(vAtlasUv), vec2(0.000001));
   float screenPxRange = max(0.5 * dot(unitRange, screenTexSize), 1.0);
-  float alpha         = clamp(sd * screenPxRange + 0.5, 0.0, 1.0);
+  // Four rotated-grid samples: one 1px ramp over-darkens strokes thinner
+  // than a pixel (both edges in one pixel); quarters box-filter them like
+  // the browser's rasterizer does.
+  vec2 dx = dFdx(vAtlasUv);
+  vec2 dy = dFdy(vAtlasUv);
+  float alpha = 0.25 * (
+    quarter(vAtlasUv - 0.125 * dx - 0.375 * dy, screenPxRange) +
+    quarter(vAtlasUv + 0.375 * dx - 0.125 * dy, screenPxRange) +
+    quarter(vAtlasUv + 0.125 * dx + 0.375 * dy, screenPxRange) +
+    quarter(vAtlasUv - 0.375 * dx + 0.125 * dy, screenPxRange)
+  );
 
   outColor = vec4(uColor * alpha * uAlpha, alpha * uAlpha);
 }`;

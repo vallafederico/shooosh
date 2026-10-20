@@ -110,6 +110,12 @@ export type EngineOptions = {
   clearColor?: Partial<ClearColor>;
   /** Default `"auto"` probes WebGPU first, then WebGL2. */
   backend?: RendererKind | "auto";
+  /**
+   * WebGL2 canvas MSAA (default true). Off for 2D layers whose primitives
+   * antialias themselves: MSAA resolve thins MSDF text by ~5% at small sizes.
+   * WebGPU canvases are never multisampled.
+   */
+  antialias?: boolean;
 };
 
 export type WebGLEngine = {

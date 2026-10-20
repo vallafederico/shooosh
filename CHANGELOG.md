@@ -7,6 +7,21 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.0.11] — 2026-10-20
+
+### Added
+
+- `EngineOptions.antialias` (WebGL2 canvas MSAA, default true). The DOM
+  layer turns it off: its glyphs and boxes antialias themselves.
+
+### Fixed
+
+- MSDF glyph coverage is box-filtered from four sub-pixel samples on both
+  backends: strokes thinner than a pixel no longer render up to 7% heavier
+  than the browser's own text at 1×.
+- DOM text on WebGL2 no longer renders ~5% lighter than on WebGPU (the
+  canvas MSAA resolve thinned the glyphs).
+
 ## [0.0.10] — 2026-10-20
 
 ### Added
