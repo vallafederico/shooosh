@@ -149,6 +149,12 @@ class WebGpuPostBackend implements PostBackend {
     }
   }
 
+  warm(effects: InternalEffect[]) {
+    if (!this.corePrograms.get("copy")?.poll() || !this.corePrograms.get("overlay")?.poll()) return false;
+    return effects.every((effect) =>
+      effect.kind !== "fragment" || this.failedEffects.has(effect.id) || Boolean(this.effectPrograms.get(effect.id)?.poll()));
+  }
+
   destroy() {
     for (const program of this.corePrograms.values()) program.destroy();
     for (const program of this.effectPrograms.values()) program.destroy();

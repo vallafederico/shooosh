@@ -84,6 +84,8 @@ export class PostProcessor {
   private engine: WebGLEngine | null;
   private frozen: FrozenRequest = { capture: false, active: false };
   private frozenWaiters: Array<() => void> = [];
+  /** The backend has compiled everything the current effects need. */
+  private warm = false;
   private readyCallbacks: Array<() => void> = [];
 
   constructor(options: PostProcessorOptions = {}) {
@@ -102,7 +104,10 @@ export class PostProcessor {
       if (this.destroyed || this.unsubscribe) return;
       const start = () => {
         if (this.destroyed || this.unsubscribe) return;
-        this.unsubscribe = engine.onPostRender((frame) => this.onPostRender(frame));
+        // Active only while there is something to do: an enabled effect, a
+        // frame to freeze or hold, or programs still compiling. Otherwise
+        // the engine draws straight to the canvas.
+        this.unsubscribe = engine.onPostRender((frame) => this.onPostRender(frame), { active: () => this.needsFrames() });
         engine.requestFrame();
       };
       // Compiled first: the chain's first frame already composites
@@ -117,7 +122,14 @@ export class PostProcessor {
   addEffect(options: Partial<Omit<PostEffect, "id">> & { id?: string } = {}) {
     const effect = createInternalEffect(options);
     this.effects.push(effect);
+    this.warm = false;
+    this.engine?.requestFrame();
     return effect.id;
+  }
+
+  /** Whether the engine should route frames through the chain. */
+  private needsFrames() {
+    return !this.warm || this.frozen.capture || this.frozen.active || this.effects.some((effect) => effect.enabled);
   }
 
   addFragmentEffect(options: FragmentEffectOptions) {
@@ -164,6 +176,7 @@ export class PostProcessor {
         Boolean(effect.fragmentShaderWgsl?.trim());
       effect.kind = hasFragment ? "fragment" : null;
       this.backend?.invalidate(effect.id);
+      this.warm = false;
     }
     if (typeof next.beforeOverlay === "boolean") {
       effect.beforeOverlay = next.beforeOverlay;
@@ -271,6 +284,10 @@ export class PostProcessor {
     const backend = this.ensureBackend(frame.backend);
     if (!backend) return;
     const captured = backend.render(frame, this.effects, this.frozen);
+    this.warm = backend.warm?.(this.effects) ?? true;
+    // Warmed up with nothing enabled: one more frame lets the engine draw
+    // straight to the canvas again.
+    if (!this.needsFrames()) this.engine?.requestFrame();
     if (captured && this.frozen.capture) {
       this.frozen = { capture: false, active: true };
       for (const resolve of this.frozenWaiters.splice(0)) resolve();

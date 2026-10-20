@@ -29,6 +29,18 @@ Versions follow [SemVer](https://semver.org/).
   (WebGPU): adding post never blanks the canvas, enabling an effect never
   waits on a compile.
 
+### Changed
+
+- Post subscribers can sit frames out (`onPostRender(cb, { active })`); the
+  post chain does whenever no effect is enabled, nothing is frozen and its
+  programs are compiled. Those frames render straight to the canvas in one
+  pass instead of three (scene and overlay targets plus the present pass).
+- DOM text runs take their geometry from the layer's tracker (whole box,
+  unclipped) instead of a getBoundingClientRect per run per frame; draw
+  callbacks only touch paint and state on the first draw; clip geometry is
+  written in place. Scrolling the GA homepage at 6x CPU throttle: script
+  502 -> ~175 ms, task 1072 -> ~645 ms.
+
 ### Fixed
 
 - Media textures outlive their bindings by 2 s (`createResourceCache`

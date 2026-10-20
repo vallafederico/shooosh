@@ -221,7 +221,7 @@ export function createGpuMsdfGlyphsRenderer(
         return;
       }
 
-      const clipData = getElementClipData(element, nextFrame.canvas, clipVertices);
+      const clipData = options.geometry?.(clipVertices) ?? getElementClipData(element, nextFrame.canvas, clipVertices);
       if (!clipData.isVisible) return;
       const elementRect = clipData.rect;
 

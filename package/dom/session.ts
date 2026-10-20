@@ -9,7 +9,7 @@ import { ItemManager } from "../src/primitives/item";
 import type { MsdfGlyphsHandle } from "../src/primitives/msdf-glyphs";
 import type { FullscreenPlaneShaders } from "../src/primitives/plane";
 import type { UniValues } from "../src/engine/uni";
-import { RectTracker, Measurements, clipGeometry, type Geometry, type Rect } from "./geometry";
+import { RectTracker, Measurements, clipGeometry, type Geometry, type Rect, boxGeometry } from "./geometry";
 import { createResourceCache } from "./resources";
 import { PaintLease, type PaintMode } from "./paint";
 import { readStyle, type ImageStyle, type BoxStyle, type TextStyle, type DomKind } from "./style";
@@ -276,9 +276,15 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
         onDraw: () => {
           if (destroyed || unavailable || printing || e.state === "disposed" || e.generation !== generation) return;
           drawn.add(group.atlas);
-          if (drawn.size === groups.length) { e.paint.hide(); e.ownStyle = e.el.style.cssText; setState(e, "active"); }
+          // Every drawn frame calls this: only the first one (or the first
+          // after a restyle showed the paint) has work to do.
+          if (drawn.size === groups.length) {
+            if (!e.paint.hidden) { e.paint.hide(); e.ownStyle = e.el.style.cssText; }
+            if (e.state !== "active") setState(e, "active");
+          }
         },
         onError: error => { if (e.generation !== generation || destroyed) return; e.failed = true; fallback(e, "Glyph draw failed"); report(e, error); engine.requestFrame(); },
+        geometry: out => boxGeometry(e.geometry, canvasRect, out),
         engine, texture: loaded.texture, glyphData: group.glyphData, glyphCount: group.glyphCount,
         distanceRange: group.atlas.distanceField?.distanceRange ?? 8,
         atlasWidth: group.atlas.common.scaleW, color, alpha, boxAspect: packed.boxAspect,
@@ -316,8 +322,8 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
       } : undefined,
       onDraw: () => {
         if (destroyed || unavailable || printing || e.state === "disposed" || e.generation !== generation || !e.item || !e.supported) return;
-        if (e.kind === "media" || e.kind === "box") { e.paint.hide(); e.ownStyle = e.el.style.cssText; }
-        setState(e, "active");
+        if ((e.kind === "media" || e.kind === "box") && !e.paint.hidden) { e.paint.hide(); e.ownStyle = e.el.style.cssText; }
+        if (e.state !== "active") setState(e, "active");
       },
       onError: error => { e.failed = true; fallback(e, "Shader or draw failed"); report(e, error); engine.requestFrame(); },
     });

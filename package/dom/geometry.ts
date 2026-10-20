@@ -69,6 +69,29 @@ export class RectTracker {
   }
 }
 
+/**
+ * The element's whole box in NDC, unclipped (the GPU clips): glyph runs lay
+ * their glyphs out across these corners, so cropping them to the canvas would
+ * squeeze the text of a partly visible element. Visible when it overlaps it.
+ */
+export function boxGeometry(snapshot: Geometry, canvas: Rect, out: Float32Array): ItemClipData {
+  const r = snapshot.rect;
+  const visible = r.width > 0 && r.height > 0 && r.left < canvas.left + canvas.width && r.left + r.width > canvas.left &&
+    r.top < canvas.top + canvas.height && r.top + r.height > canvas.top;
+  if (visible) {
+    const x0 = (r.left - canvas.left) / canvas.width * 2 - 1;
+    const x1 = (r.left + r.width - canvas.left) / canvas.width * 2 - 1;
+    const y0 = 1 - (r.top - canvas.top) / canvas.height * 2;
+    const y1 = 1 - (r.top + r.height - canvas.top) / canvas.height * 2;
+    out[0] = x0; out[1] = y0; out[2] = 0; out[3] = 0;
+    out[4] = x0; out[5] = y1; out[6] = 0; out[7] = 1;
+    out[8] = x1; out[9] = y0; out[10] = 1; out[11] = 0;
+    out[12] = x1; out[13] = y1; out[14] = 1; out[15] = 1;
+  }
+  return { vertices: out, isVisible: visible,
+    rect: { ...r, right: r.left + r.width, bottom: r.top + r.height } };
+}
+
 /** Crop geometry AND UVs. The original rect remains the texture-fit reference. */
 export function clipGeometry(snapshot: Geometry, canvas: Rect, out: Float32Array): ItemClipData {
   const r = snapshot.rect;
@@ -81,7 +104,12 @@ export function clipGeometry(snapshot: Geometry, canvas: Rect, out: Float32Array
     const y1 = 1 - (clipped.top + clipped.height - canvas.top) / canvas.height * 2;
     const u0 = (clipped.left - r.left) / r.width, u1 = u0 + clipped.width / r.width;
     const v0 = (clipped.top - r.top) / r.height, v1 = v0 + clipped.height / r.height;
-    out.set([x0,y0,u0,v0, x0,y1,u0,v1, x1,y0,u1,v0, x1,y1,u1,v1]);
+    // Written in place: this runs for every visible item and glyph run on
+    // every frame, so no temporary array.
+    out[0] = x0; out[1] = y0; out[2] = u0; out[3] = v0;
+    out[4] = x0; out[5] = y1; out[6] = u0; out[7] = v1;
+    out[8] = x1; out[9] = y0; out[10] = u1; out[11] = v0;
+    out[12] = x1; out[13] = y1; out[14] = u1; out[15] = v1;
   }
   return { vertices: out, isVisible: visible,
     rect: { ...r, right: r.left + r.width, bottom: r.top + r.height } };

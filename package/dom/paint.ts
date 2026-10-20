@@ -23,6 +23,8 @@ function hiddenValue(mode: PaintMode, prop: string) {
 export class PaintLease {
   private previous: Array<{ prop: string; value: string; priority: string }> | null = null
   constructor(private el: HTMLElement, private mode: PaintMode = "opacity") {}
+  /** True while this lease holds the paint hidden. */
+  get hidden() { return this.previous !== null; }
   hide() {
     if (this.previous) return
     this.previous = MODE_PROPS[this.mode].map((prop) => ({

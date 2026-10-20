@@ -66,6 +66,8 @@ export type PostBackend = {
   render: (frame: EnginePostFrame, effects: InternalEffect[], frozen: FrozenRequest) => boolean;
   /** Drop cached programs for an effect whose shader changed or was removed. */
   invalidate: (id: string) => void;
+  /** Every program these effects (and the chain's own passes) need is compiled. */
+  warm?: (effects: InternalEffect[]) => boolean;
   destroy: () => void;
 };
 

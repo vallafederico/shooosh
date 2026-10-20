@@ -121,7 +121,8 @@ export function mergeClearColor(
 
 export type SubscriberRegistry<RenderCb, PostCb> = {
   subscribeRender: (callback: RenderCb, options?: { layer?: number; overlay?: boolean }) => () => void;
-  subscribePostRender: (callback: PostCb) => () => void;
+  /** `active` (default always) lets a subscriber sit a frame out: with none active the frame goes straight to the canvas. */
+  subscribePostRender: (callback: PostCb, options?: { active?: () => boolean }) => () => void;
   /**
    * Sorted by layer then insertion order; cache rebuilt lazily. `"scene"` /
    * `"overlay"` pick one stage; with no stage, overlay subscribers come last
@@ -146,7 +147,7 @@ export function createSubscriberRegistry<RenderCb, PostCb>(
   let nextId = 1;
   let nextOrder = 0;
   const renderSubscribers = new Map<number, Entry>();
-  const postRenderSubscribers = new Set<PostCb>();
+  const postRenderSubscribers = new Map<PostCb, (() => boolean) | undefined>();
   let sortedCache: Entry[] | null = null;
 
   return {
@@ -161,8 +162,8 @@ export function createSubscriberRegistry<RenderCb, PostCb>(
         sortedCache = null;
       };
     },
-    subscribePostRender: (callback) => {
-      postRenderSubscribers.add(callback);
+    subscribePostRender: (callback, options = {}) => {
+      postRenderSubscribers.set(callback, options.active);
       onSubscribe();
       return () => {
         postRenderSubscribers.delete(callback);
@@ -184,8 +185,11 @@ export function createSubscriberRegistry<RenderCb, PostCb>(
       for (const entry of renderSubscribers.values()) if (entry.overlay) return true;
       return false;
     },
-    hasPostSubscribers: () => postRenderSubscribers.size > 0,
-    forEachPost: (fn) => postRenderSubscribers.forEach(fn),
+    hasPostSubscribers: () => {
+      for (const active of postRenderSubscribers.values()) if (!active || active()) return true;
+      return false;
+    },
+    forEachPost: (fn) => postRenderSubscribers.forEach((active, callback) => { if (!active || active()) fn(callback); }),
     clear: () => {
       renderSubscribers.clear();
       postRenderSubscribers.clear();

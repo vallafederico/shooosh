@@ -17,7 +17,7 @@ declare const __SHOOOSH_GL__: boolean;
  */
 
 import { getDefaultEngine, type EngineFrame, type WebGLEngine } from "../engine/engine";
-import { getElementClipData } from "./item.utils";
+import { getElementClipData, type ItemClipData } from "./item.utils";
 import { compileProgramAsync, type AsyncProgram } from "../shaders/compile";
 import type { TextureLoaderResult } from "../loaders/texture-loader";
 import { createLazyGpuFactory } from "./pending-attach";
@@ -41,6 +41,11 @@ export type MsdfGlyphsOptions = {
   layer?: number;
   /** Render in the engine's overlay stage (persistent chrome; see RenderSubscriptionOptions). */
   overlay?: boolean;
+  /**
+   * Clip geometry for this frame, from a caller that already tracks the
+   * element (the DOM layer): skips a getBoundingClientRect per run per frame.
+   */
+  geometry?: (out: Float32Array) => ItemClipData;
   uni?: { value1?: number; value2?: number; value3?: number; value4?: number };
   /** Explicit engine; otherwise the default engine is used. */
   engine?: WebGLEngine;
@@ -301,7 +306,7 @@ function createMsdfGlyphsRenderer(
       if (glyphCount === 0) return;
 
       // Visibility check — also yields fresh element dimensions each frame.
-      const clipData = getElementClipData(element, nextFrame.canvas, clipVertices);
+      const clipData = options.geometry?.(clipVertices) ?? getElementClipData(element, nextFrame.canvas, clipVertices);
       if (!clipData.isVisible) return;
       const elemRect = clipData.rect;
 

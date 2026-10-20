@@ -596,6 +596,13 @@ void main() {
    * before the processor subscribes, so its first frames already present
    * scene + overlay.
    */
+  warm(effects: InternalEffect[]) {
+    if (this.compileState !== "ready" || !this.programs?.blitUpright) return false;
+    return [...effects, OVERLAY_EFFECT].every((effect) =>
+      effect.kind !== "fragment" || this.failedEffects.has(effect.id) ||
+      (this.customPrograms.has(effect.id) && this.customMirrorPrograms.has(effect.id)));
+  }
+
   async prewarm(engine: WebGLEngine, effects: InternalEffect[]) {
     const gl = engine.gl;
     if (!gl || this.compileState !== "idle") return;

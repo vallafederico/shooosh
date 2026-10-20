@@ -144,7 +144,12 @@ export type WebGLEngine = {
     callback: RenderCallback,
     options?: RenderSubscriptionOptions,
   ) => () => void;
-  onPostRender: (callback: PostRenderCallback) => () => void;
+  /**
+   * Post-process each frame. With `active` returning false the subscriber
+   * sits the frame out; when no subscriber is active the frame renders
+   * straight to the canvas (no offscreen targets, no extra passes).
+   */
+  onPostRender: (callback: PostRenderCallback, options?: { active?: () => boolean }) => () => void;
   /** Retain a caller-owned WebGL canvas context for later remounting. */
   destroy: (options?: { retainContext?: boolean }) => void;
 };
