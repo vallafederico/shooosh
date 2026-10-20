@@ -33,6 +33,7 @@ export type GpuMsdfGlyphsRenderer = {
   render: (frame: EngineFrame) => void;
   setGlyphData: (data: Float32Array, count: number, boxAspect?: number) => void;
   setUni: (next: Partial<MsdfUni>) => void;
+  setPaint: (color?: [number, number, number], alpha?: number) => void;
   destroy: () => void;
 };
 
@@ -144,6 +145,7 @@ export function createGpuMsdfGlyphsRenderer(
       render() {},
       setGlyphData() {},
       setUni() {},
+      setPaint() {},
       destroy() {},
     };
   }
@@ -164,6 +166,8 @@ export function createGpuMsdfGlyphsRenderer(
   let glyphData = options.glyphData;
   let glyphCount = options.glyphCount;
   let boxAspect = options.boxAspect;
+  let color = options.color;
+  let alpha = options.alpha;
   let instanceBuffer: GpuBuffer | null = null;
   let instanceCapacity = 0;
   let instanceDirty = true;
@@ -234,10 +238,10 @@ export function createGpuMsdfGlyphsRenderer(
       uniformValues[5] = Math.max(elementRect.width, 1);
       uniformValues[6] = uni.value3;
       uniformValues[7] = Math.max(elementRect.height, 1);
-      uniformValues[8] = options.color[0];
-      uniformValues[9] = options.color[1];
-      uniformValues[10] = options.color[2];
-      uniformValues[11] = options.alpha;
+      uniformValues[8] = color[0];
+      uniformValues[9] = color[1];
+      uniformValues[10] = color[2];
+      uniformValues[11] = alpha;
       uniformValues[12] = boxAspect;
       uniformValues[13] = options.distanceRange;
       uniformValues[14] = options.atlasWidth;
@@ -266,6 +270,12 @@ export function createGpuMsdfGlyphsRenderer(
       if (next.value2 !== undefined && next.value2 !== uni.value2) { uni.value2 = next.value2; changed = true; }
       if (next.value3 !== undefined && next.value3 !== uni.value3) { uni.value3 = next.value3; changed = true; }
       if (next.value4 !== undefined && next.value4 !== uni.value4) { uni.value4 = next.value4; changed = true; }
+      if (changed) (options.engine ?? getDefaultEngine())?.requestFrame();
+    },
+    setPaint(nextColor, nextAlpha) {
+      const changed = nextColor && nextColor.some((v, i) => v !== color[i]) || nextAlpha !== undefined && nextAlpha !== alpha;
+      if (nextColor) color = nextColor;
+      if (nextAlpha !== undefined) alpha = nextAlpha;
       if (changed) (options.engine ?? getDefaultEngine())?.requestFrame();
     },
     destroy() {

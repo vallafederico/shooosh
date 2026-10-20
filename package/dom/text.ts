@@ -3,7 +3,10 @@
  *
  * How to use: packDomTextGroups(element, matchAtlas) after matching baked bmfonts.
  * dst is each character's Range rect in element 0..1. Missing glyphs fail the run
- * so native type stays. Mixed weight is split per atlas, not screenshoted.
+ * so native type stays. Mixed weight and style are split per atlas, not
+ * screenshoted. `text-transform` maps each code point to the glyph the browser
+ * drew (uppercase, lowercase, capitalize); a mapping that changes length (ß → SS)
+ * fails the run.
  */
 export type BmfontChar = { id: number; x: number; y: number; width: number; height: number; xoffset?: number; yoffset?: number }
 export type BmfontAtlas = {
@@ -35,6 +38,35 @@ function weightOf(value: string) {
   return Number.isFinite(n) ? n : 400
 }
 
+export type FontStyleName = "normal" | "italic"
+
+/** `italic` and `oblique` both match an italic atlas. */
+export function styleOf(value: string): FontStyleName {
+  return value === "normal" ? "normal" : "italic"
+}
+
+export type TextTransform = "none" | "uppercase" | "lowercase" | "capitalize"
+
+export function transformOf(value: string): TextTransform | null {
+  return value === "none" || value === "uppercase" || value === "lowercase" || value === "capitalize" ? value : null
+}
+
+/**
+ * The code point the browser paints for `code` under `transform`, or null when
+ * the mapping is not one code point. `wordStart` is true for the first letter
+ * of a word (capitalize).
+ */
+export function transformCode(code: number, transform: TextTransform, wordStart: boolean): number | null {
+  if (transform === "none") return code
+  const char = String.fromCodePoint(code)
+  const out = transform === "uppercase" || transform === "capitalize" && wordStart ? char.toUpperCase()
+    : transform === "lowercase" ? char.toLowerCase() : char
+  const mapped = out.codePointAt(0)
+  return mapped !== undefined && String.fromCodePoint(mapped) === out ? mapped : null
+}
+
+const wordBreak = /[\s\u00a0\-\u2010-\u2015/(\[{"'\u2018\u201c]/
+
 export function familyOf(fontFamily: string) {
   return fontFamily.split(",")[0]?.replace(/['"]/g, "").trim() ?? ""
 }
@@ -47,7 +79,7 @@ export function glyphMap(atlas: BmfontAtlas) {
 
 export function packDomTextGroups(
   element: HTMLElement,
-  match: (family: string, weight: number) => BmfontAtlas | null,
+  match: (family: string, weight: number, style: FontStyleName) => BmfontAtlas | null,
 ) {
   const box = element.getBoundingClientRect()
   const width = Math.max(box.width, 1)
@@ -58,18 +90,21 @@ export function packDomTextGroups(
   const range = document.createRange()
   const measure = document.createElement("canvas").getContext("2d")
   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+  // Capitalize works across inline boundaries: "<b>a</b>b" is one word.
+  let wordStart = true
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const text = node as Text
     const parent = text.parentElement
     if (!parent) continue
     const style = getComputedStyle(parent)
-    if (style.color !== baseStyle.color || style.fontStyle !== "normal" || style.textTransform !== "none" ||
+    const transform = transformOf(style.textTransform)
+    if (style.color !== baseStyle.color || !transform ||
       style.direction !== "ltr" || style.textShadow !== "none" || style.transform !== "none" ||
       Number(style.opacity) !== 1 || style.visibility !== "visible" || style.display === "none") {
       if (text.data.trim()) missing++
       continue
     }
-    const atlas = match(familyOf(style.fontFamily), weightOf(style.fontWeight))
+    const atlas = match(familyOf(style.fontFamily), weightOf(style.fontWeight), styleOf(style.fontStyle))
     if (!atlas) {
       if (text.data.trim()) missing++
       continue
@@ -92,13 +127,17 @@ export function packDomTextGroups(
     const value = text.data
     for (let i = 0; i < value.length;) {
       const start = i
-      const code = value.codePointAt(i)!
-      i += code > 0xffff ? 2 : 1
-      if (code === 10 || code === 13 || code === 32) continue
+      const source = value.codePointAt(i)!
+      i += source > 0xffff ? 2 : 1
+      const atWordStart = wordStart
+      wordStart = wordBreak.test(String.fromCodePoint(source))
+      if (source === 10 || source === 13 || source === 32) continue
       range.setStart(text, start)
       range.setEnd(text, i)
       const rect = range.getBoundingClientRect()
       if (rect.width < 0.2 && rect.height < 0.2) continue
+      const code = transformCode(source, transform, atWordStart)
+      if (code === null) { missing++; continue }
       const glyph = bucket.chars.get(code)
       if (!glyph || glyph.width <= 0 || glyph.height <= 0) {
         missing++

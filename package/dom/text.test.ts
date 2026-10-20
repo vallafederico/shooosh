@@ -17,3 +17,19 @@ test("font atlas validation rejects corrupt metrics, duplicate glyphs and out-of
     expect(() => validateFontAtlas(bad)).toThrow();
   }
 });
+
+test("text-transform maps each code point to the glyph the browser paints", async () => {
+  const { transformCode, transformOf, styleOf } = await import("./text")
+  const a = "a".codePointAt(0)!, A = "A".codePointAt(0)!
+  expect(transformCode(a, "uppercase", false)).toBe(A)
+  expect(transformCode(A, "lowercase", false)).toBe(a)
+  expect(transformCode(a, "capitalize", true)).toBe(A)
+  expect(transformCode(a, "capitalize", false)).toBe(a)
+  expect(transformCode(a, "none", true)).toBe(a)
+  // ß uppercases to two letters: not one glyph, so the run stays native.
+  expect(transformCode("ß".codePointAt(0)!, "uppercase", false)).toBeNull()
+  expect(transformCode("é".codePointAt(0)!, "uppercase", false)).toBe("É".codePointAt(0)!)
+  expect(transformOf("full-width")).toBeNull()
+  expect(styleOf("oblique 10deg")).toBe("italic")
+  expect(styleOf("normal")).toBe("normal")
+})

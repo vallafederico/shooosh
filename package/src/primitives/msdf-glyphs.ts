@@ -48,6 +48,8 @@ export type MsdfGlyphsHandle = {
   /** Update packed glyphs; pass boxAspect when the layout bounds change. */
   setGlyphData(data: Float32Array, count: number, boxAspect?: number): void;
   setUni(next: Partial<{ value1: number; value2: number; value3: number; value4: number }>): void;
+  /** Change color and/or alpha without rebuilding (a fade, a hover tint). */
+  setPaint(color?: [number, number, number], alpha?: number): void;
   destroy(): void;
 };
 
@@ -174,6 +176,7 @@ type MsdfGlyphsRenderer = {
   render: (frame: EngineFrame) => void;
   setGlyphData: (data: Float32Array, count: number, boxAspect?: number) => void;
   setUni: (next: Partial<UniStore>) => void;
+  setPaint: (color?: [number, number, number], alpha?: number) => void;
   destroy: () => void;
 };
 
@@ -188,6 +191,7 @@ function createMsdfGlyphsRenderer(
       render() {},
       setGlyphData() {},
       setUni() {},
+      setPaint() {},
       destroy() {},
     };
   }
@@ -196,6 +200,8 @@ function createMsdfGlyphsRenderer(
   let glyphData = options.glyphData;
   let glyphCount = options.glyphCount;
   let boxAspect = options.boxAspect;
+  let color = options.color;
+  let alpha = options.alpha;
   let instanceDirty = true;
 
   const uni: UniStore = {
@@ -325,10 +331,10 @@ function createMsdfGlyphsRenderer(
         gl.uniform1f(loc_uAtlasW, options.atlasWidth);
       }
       if (loc_uColor) {
-        gl.uniform3f(loc_uColor, options.color[0], options.color[1], options.color[2]);
+        gl.uniform3f(loc_uColor, color[0], color[1], color[2]);
       }
       if (loc_uAlpha) {
-        gl.uniform1f(loc_uAlpha, options.alpha);
+        gl.uniform1f(loc_uAlpha, alpha);
       }
       if (glTexture && loc_uTexture) {
         gl.activeTexture(gl.TEXTURE0);
@@ -361,6 +367,13 @@ function createMsdfGlyphsRenderer(
       if (next.value2 !== undefined && next.value2 !== uni.value2) { uni.value2 = next.value2; changed = true; }
       if (next.value3 !== undefined && next.value3 !== uni.value3) { uni.value3 = next.value3; changed = true; }
       if (next.value4 !== undefined && next.value4 !== uni.value4) { uni.value4 = next.value4; changed = true; }
+      if (changed) (options.engine ?? getDefaultEngine())?.requestFrame();
+    },
+
+    setPaint(nextColor, nextAlpha) {
+      const changed = nextColor && nextColor.some((v, i) => v !== color[i]) || nextAlpha !== undefined && nextAlpha !== alpha;
+      if (nextColor) color = nextColor;
+      if (nextAlpha !== undefined) alpha = nextAlpha;
       if (changed) (options.engine ?? getDefaultEngine())?.requestFrame();
     },
 
@@ -410,6 +423,10 @@ export function createMsdfGlyphs(
     setUni(next) {
       currentOptions = { ...currentOptions, uni: { ...currentOptions.uni, ...next } };
       lifecycle.getRenderer()?.setUni(next);
+    },
+    setPaint(color, alpha) {
+      currentOptions = { ...currentOptions, color: color ?? currentOptions.color, alpha: alpha ?? currentOptions.alpha };
+      lifecycle.getRenderer()?.setPaint(color, alpha);
     },
     destroy() {
       lifecycle.destroy();

@@ -9,7 +9,7 @@ export type BoxStyle = {
   fill: [number, number, number, number]
   radii: [number, number, number, number]
 }
-export type TextStyle = { family: string; weight: number; color: [number, number, number] }
+export type TextStyle = { family: string; weight: number; style: "normal" | "italic"; color: [number, number, number]; alpha: number }
 export type StyleResult = { reason?: string; image: ImageStyle; box?: BoxStyle; text?: TextStyle }
 
 const zero = (value: string) => value.split(/\s+/).every(v => parseFloat(v) === 0)
@@ -31,13 +31,18 @@ export function readStyle(element: HTMLElement, tracker: RectTracker, kind: DomK
   const own = get(element)
   const image: ImageStyle = { fit: "stretch", position: [0.5, 0.5] }
   tracker.clippers = []; tracker.pinned = false
+  // Text and boxes fold ancestor opacity into their own alpha (a page fading
+  // in or out); images and custom quads still need native group opacity.
+  const foldsOpacity = kind === "text" || kind === "box"
+  let opacity = 1
   for (let el: HTMLElement | null = element; el; el = el.parentElement) {
     const s = get(el)
     if (s.display === "none" || s.visibility !== "visible" || s.contentVisibility === "hidden") return { reason: "Element or ancestor is hidden", image }
     if (s.zoom && s.zoom !== "1" && s.zoom !== "normal" || s.transform !== "none" || s.rotate && s.rotate !== "none" || s.scale && s.scale !== "none" || s.translate && s.translate !== "none" || s.perspective !== "none")
       return { reason: "CSS transforms are not supported in this first release", image }
-    if (Number(s.opacity) !== 1 || s.filter !== "none" || s.mixBlendMode !== "normal" || s.clipPath !== "none" || s.maskImage && s.maskImage !== "none" || s.backdropFilter && s.backdropFilter !== "none")
+    if (!foldsOpacity && Number(s.opacity) !== 1 || s.filter !== "none" || s.mixBlendMode !== "normal" || s.clipPath !== "none" || s.maskImage && s.maskImage !== "none" || s.backdropFilter && s.backdropFilter !== "none")
       return { reason: "Opacity, filters, masks and blending require native paint", image }
+    opacity *= Number(s.opacity)
     if (s.position === "fixed" || s.position === "sticky") tracker.pinned = true
     if (el !== element && (s.overflowX !== "visible" || s.overflowY !== "visible")) {
       if (s.overflowX === "visible" || s.overflowY === "visible") return { reason: "Single-axis clipping is not supported", image }
@@ -72,7 +77,7 @@ export function readStyle(element: HTMLElement, tracker: RectTracker, kind: DomK
     return {
       image,
       box: {
-        fill,
+        fill: [fill[0], fill[1], fill[2], fill[3] * opacity],
         radii: [
           radiusPx(own.borderTopLeftRadius),
           radiusPx(own.borderTopRightRadius),
@@ -84,14 +89,17 @@ export function readStyle(element: HTMLElement, tracker: RectTracker, kind: DomK
   }
   if (kind === "text") {
     const color = parseCssColor(own.color)
-    if (!color || color[3] !== 1) return { reason: "Translucent text stays native", image }
+    if (!color) return { reason: "Text color could not be read", image }
     if (tracker.clippers.length) return { reason: "Clipped text stays native", image }
-    if (own.fontStyle !== "normal" || own.textTransform !== "none" || own.direction !== "ltr") return { reason: "Styled or bidirectional text stays native", image }
+    if (own.direction !== "ltr") return { reason: "Bidirectional text stays native", image }
     const family = own.fontFamily.split(",")[0]?.replace(/['"]/g, "").trim() ?? ""
     if (!family) return { reason: "Text needs a font family", image }
     if (own.textShadow !== "none") return { reason: "Text shadows remain native", image }
     if (own.writingMode && own.writingMode !== "horizontal-tb") return { reason: "Vertical text stays native", image }
-    return { image, text: { family, weight: fontWeight(own.fontWeight), color: [color[0], color[1], color[2]] } }
+    return { image, text: {
+      family, weight: fontWeight(own.fontWeight), style: own.fontStyle === "normal" ? "normal" : "italic",
+      color: [color[0], color[1], color[2]], alpha: color[3] * opacity,
+    } }
   }
   return { image }
 }

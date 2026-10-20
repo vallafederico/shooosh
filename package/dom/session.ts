@@ -22,7 +22,8 @@ export type DomBindingState = "preparing" | "active" | "fallback" | "disposed";
 export type DomReadyResult = { state: "active" | "fallback" | "disposed"; reason?: string };
 export type DomError = { element: HTMLElement | null; error: unknown };
 export type DomBindingOptions = { shaders?: FullscreenPlaneShaders; uni?: UniValues };
-export type DomFontSource = { family: string; weight?: number; json: string; texture: string };
+/** A baked atlas for one face: family + weight + style must match the computed CSS. */
+export type DomFontSource = { family: string; weight?: number; style?: "normal" | "italic"; json: string; texture: string };
 export type DomBinding = {
   readonly element: HTMLElement;
   readonly state: DomBindingState;
@@ -57,7 +58,7 @@ export type DomLayer = {
 const empty: Geometry = { rect: { left: 0, top: 0, width: 0, height: 0 }, clip: null };
 const paintMode: Record<DomKind, PaintMode> = { bind: "opacity", media: "opacity", box: "box", text: "color" };
 
-type LoadedFont = { family: string; weight: number; atlas: BmfontAtlas; texture: TextureLoaderResult; release: () => void };
+type LoadedFont = { family: string; weight: number; style: "normal" | "italic"; atlas: BmfontAtlas; texture: TextureLoaderResult; release: () => void };
 type CreateMsdfGlyphs = typeof import("../src/primitives/msdf-glyphs").createMsdfGlyphs;
 
 type Entry = {
@@ -126,9 +127,9 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     e.item = null; e.texture = null; entries.delete(e.el); ro.unobserve(e.el);
     setState(e, "disposed"); invalidate();
   };
-  const matchFont = (family: string, weight: number) => {
+  const matchFont = (family: string, weight: number, style: "normal" | "italic") => {
     const name = family.toLowerCase();
-    return fonts.find(f => f.family.toLowerCase() === name && f.weight === weight)
+    return fonts.find(f => f.family.toLowerCase() === name && f.weight === weight && f.style === style)
       ?? null;
   };
   const loadMsdf = () => {
@@ -158,7 +159,7 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
         const texture = await resource.ready;
         if (destroyed || unavailable) { release(); fontReleases.delete(release); return; }
         if (texture.width !== atlas.common.scaleW || texture.height !== atlas.common.scaleH) throw new Error("Font atlas dimensions do not match its texture");
-        fonts.push({ family: font.family, weight: font.weight ?? 400, atlas, texture, release: resource.release });
+        fonts.push({ family: font.family, weight: font.weight ?? 400, style: font.style ?? "normal", atlas, texture, release: resource.release });
       } catch (error) {
         if (release) { release(); fontReleases.delete(release); }
         if (!destroyed) options.onError?.({ element: null, error });
@@ -188,22 +189,30 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
       return;
     }
     if (!fonts.length) { fallback(e, "No font atlases"); return; }
-    const packed = packDomTextGroups(e.el, (family, weight) => matchFont(family, weight)?.atlas ?? null);
+    const packed = packDomTextGroups(e.el, (family, weight, style) => matchFont(family, weight, style)?.atlas ?? null);
     if (packed.missing) { fallback(e, "Missing glyphs stay native"); return; }
     if (e.el.textContent?.trim() && packed.groups.every(g => g.glyphCount === 0)) {
       fallback(e, "No glyphs to paint"); return;
     }
     const groups = packed.groups.filter(g => g.glyphCount > 0);
-    const paintKey = JSON.stringify([e.text, groups.map(g => fonts.findIndex(f => f.atlas === g.atlas))]);
+    // Color and alpha are paint, not layout: they update in place (setPaint).
+    const { color: _color, alpha: _alpha, ...face } = e.text;
+    const paintKey = JSON.stringify([face, groups.map(g => fonts.findIndex(f => f.atlas === g.atlas))]);
     // Invalidation can come from scrolling classes or unrelated DOM changes.
     // Keep ready GPU resources when the relative glyph layout/paint is identical.
     const textKey = JSON.stringify([paintKey, packed.boxAspect, groups.map(g => [...g.glyphData])]);
     e.textDirty = false;
-    if (e.glyphs.length && e.textKey === textKey) return;
+    if (e.glyphs.length && e.textKey === textKey) {
+      for (const g of e.glyphs) g.setPaint(e.text.color, e.text.alpha);
+      return;
+    }
     // Reflow changes instance data, not the shader or atlas. Retain the ready
     // renderer so mobile viewport changes cannot reopen a compilation gap.
     if (e.glyphs.length && e.textPaintKey === paintKey) {
-      groups.forEach((group, index) => e.glyphs[index]!.setGlyphData(group.glyphData, group.glyphCount, packed.boxAspect));
+      groups.forEach((group, index) => {
+        e.glyphs[index]!.setGlyphData(group.glyphData, group.glyphCount, packed.boxAspect);
+        e.glyphs[index]!.setPaint(e.text!.color, e.text!.alpha);
+      });
       e.textKey = textKey;
       return;
     }
@@ -212,6 +221,7 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     e.textPaintKey = paintKey;
     const generation = e.generation;
     const color = e.text.color;
+    const alpha = e.text.alpha;
     const drawn = new Set<BmfontAtlas>();
     for (const group of groups) {
       const loaded = fonts.find(f => f.atlas === group.atlas);
@@ -225,7 +235,7 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
         onError: error => { if (e.generation !== generation || destroyed) return; e.failed = true; fallback(e, "Glyph draw failed"); report(e, error); engine.requestFrame(); },
         engine, texture: loaded.texture, glyphData: group.glyphData, glyphCount: group.glyphCount,
         distanceRange: group.atlas.distanceField?.distanceRange ?? 8,
-        atlasWidth: group.atlas.common.scaleW, color, alpha: 1, boxAspect: packed.boxAspect,
+        atlasWidth: group.atlas.common.scaleW, color, alpha, boxAspect: packed.boxAspect,
         layer: 10 + e.order,
       }));
     }
@@ -325,7 +335,11 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     const moving = leases > 0 || document.getAnimations().some(a => a.playState === "running" &&
       a.effect instanceof KeyframeEffect && a.effect.target instanceof Element &&
       [...entries.keys()].some(el => a.effect instanceof KeyframeEffect && a.effect.target instanceof Element && a.effect.target.contains(el)));
-    const restyle = dirty || moving; dirty = false;
+    const restyle = dirty || moving;
+    // A running fade restyles every frame without changing layout: text then
+    // only needs new paint, not another per-character measurement.
+    const layoutStable = !dirty && leases === 0;
+    dirty = false;
     const styles = new Map<Element, CSSStyleDeclaration>();
     const current = [...entries.values()];
     if (restyle) for (const e of current) restore(e);
@@ -340,12 +354,18 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
         const result = readStyle(e.el, e.tracker, e.kind, styles);
         const fragment = e.options.shaders?.fragment ?? e.options.shaders?.wgsl;
         if (fragment && /^\s*#version/.test(fragment)) result.reason = "DOM adapter shaders must be authored in WGSL";
-        const boxChanged = JSON.stringify(e.box) !== JSON.stringify(result.box);
+        const previousText = e.text;
         e.style = result.image; e.box = result.box; e.text = result.text; e.supported = !result.reason;
         if (result.reason) actions.push(() => fallback(e, result.reason!));
         e.tracker.invalidate();
-        if (e.kind === "text") e.textDirty = true;
-        if (e.kind === "box" && boxChanged) actions.push(() => { e.item?.destroy(); e.item = null; });
+        if (e.kind === "text") {
+          const next = result.text;
+          const paintOnly = layoutStable && !!next && !!previousText && e.glyphs.length > 0 &&
+            next.family === previousText.family && next.weight === previousText.weight && next.style === previousText.style;
+          if (paintOnly) { for (const g of e.glyphs) g.setPaint(next.color, next.alpha); }
+          else e.textDirty = true;
+        }
+        // Box fill and radii reach the shader through setUni below; the item stays.
       }
       e.geometry = e.tracker.read(scroll, measurements, moving);
       if (e.order !== index) { e.order = index; actions.push(() => { e.item?.destroy(); e.item = null; clearGlyphs(e); }); }
