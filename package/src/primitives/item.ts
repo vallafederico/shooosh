@@ -45,6 +45,8 @@ const ensureGpuItemFactory = /* @__PURE__ */ createLazyGpuFactory({
 
 export type ItemOptions = {
   layer?: number;
+  /** Render in the engine's overlay stage (persistent chrome; see RenderSubscriptionOptions). */
+  overlay?: boolean;
   shaders?: FullscreenPlaneShaders;
   debugUv?: boolean;
   uni?: UniValues;
@@ -79,6 +81,7 @@ export class ItemManager {
       engine: integration?.engine,
       onError: integration?.onError,
       layer: options.layer ?? 10,
+      overlay: options.overlay,
       createRenderer: (frame) => {
         if ((typeof __SHOOOSH_GPU__ === "undefined" || __SHOOOSH_GPU__) && frame.backend === "webgpu") {
           const createGpuRenderer = ensureGpuItemFactory();
@@ -134,6 +137,11 @@ export class ItemManager {
 
   getUni() {
     return this.uni.target;
+  }
+
+  /** Move to another render layer (paint order), keeping GPU resources. */
+  setLayer(layer: number) {
+    this.lifecycle.setLayer(layer);
   }
 
   destroy() {

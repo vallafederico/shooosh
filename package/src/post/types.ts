@@ -10,7 +10,7 @@
  * Docs: docs/site-patterns.md · skill shooosh-post
  */
 
-import type { EnginePostFrame } from "../engine/engine";
+import type { EnginePostFrame, WebGLEngine } from "../engine/engine";
 import { ensureWatchableUni, type UniValues, type UniWatchController } from "../engine/uni";
 
 /** Only author-supplied `applyEffect` snippets — no named package presets. */
@@ -27,6 +27,12 @@ export type PostEffect = {
   /** WGSL `applyEffect` — WebGPU. */
   fragmentShaderWgsl?: string;
   passes?: number;
+  /**
+   * Run on the scene before the engine's overlay stage is composited over it
+   * (a page transition that must leave persistent chrome alone). Default
+   * false: the effect sees the scene with the overlay.
+   */
+  beforeOverlay?: boolean;
   /**
    * Extra named samplers (WebGL2 post only today). Return a texture handle
    * from `loadTexture` (or anything with `{ texture, gl }`); the WebGPU chain
@@ -54,6 +60,8 @@ export type FrozenRequest = { capture: boolean; active: boolean };
 
 /** One backend's post chain. Loaded on demand by the PostProcessor facade. */
 export type PostBackend = {
+  /** Compile ahead of the first frame (optional), so subscribing never shows a partial chain. */
+  prewarm?: (engine: WebGLEngine, effects: InternalEffect[]) => Promise<void>;
   /** Returns true when it captured the frozen frame this call. */
   render: (frame: EnginePostFrame, effects: InternalEffect[], frozen: FrozenRequest) => boolean;
   /** Drop cached programs for an effect whose shader changed or was removed. */
@@ -79,6 +87,7 @@ export function createInternalEffect(
     fragmentShader: options.fragmentShader,
     fragmentShaderWgsl: options.fragmentShaderWgsl,
     passes: Math.max(1, Math.floor(options.passes ?? 1)),
+    beforeOverlay: Boolean(options.beforeOverlay),
     textureUniforms: options.textureUniforms,
     uni: options.uni,
     uniWatch: ensureWatchableUni(options.uni ?? {}),

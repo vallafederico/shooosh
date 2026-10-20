@@ -218,6 +218,10 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
       e.loading = false; e.failed = true; fallback(e, "Image upload failed"); report(e, error); engine.requestFrame();
     });
   };
+  // Persistent chrome (inside `[data-sh-overlay]`) draws in the engine's
+  // overlay stage: post effects marked `beforeOverlay` (a page transition)
+  // never touch it, later ones (a lens) still do.
+  const isOverlay = (e: Entry) => e.el.closest("[data-sh-overlay]") !== null;
   const attachText = (e: Entry) => {
     if (e.glyphs.length && !e.textDirty || e.failed || !e.supported || !e.text || printing || unavailable) return;
     if (msdfFailed) { e.failed = true; fallback(e, "Glyph renderer failed to load"); return; }
@@ -279,6 +283,7 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
         distanceRange: group.atlas.distanceField?.distanceRange ?? 8,
         atlasWidth: group.atlas.common.scaleW, color, alpha, boxAspect: packed.boxAspect,
         layer: 10 + e.order,
+        overlay: isOverlay(e),
       }));
     }
     // Off screen, the glyphs only draw once scrolled in; the page already
@@ -298,7 +303,7 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     const generation = e.generation;
     const shaders = e.kind === "box" ? (e.options.shaders ?? boxShader) : (e.options.shaders ?? imageShader);
     const uni = e.kind === "box" && e.box ? { ...boxUni(e.box, e.geometry.rect), ...e.options.uni } : e.options.uni;
-    e.item = new ItemManager(e.el, { ...e.options, uni, layer: 10 + e.order,
+    e.item = new ItemManager(e.el, { ...e.options, uni, layer: 10 + e.order, overlay: isOverlay(e),
       texture: e.texture, shaders }, {
       engine,
       geometry: out => clipGeometry(e.geometry, canvasRect, out),
@@ -414,7 +419,6 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     // read and hide it again after (below): unchanged ones stay on the GPU
     // whether or not they are on screen this frame.
     const wasActive = targets.filter(e => e.state === "active" && e.kind !== "bind");
-    const rebuilt = new Set<Entry>();
     for (const e of targets) restore(e);
     const ordered = restyleAll ? orderDomPaint(current, styles) : current.sort((a, b) => a.order - b.order);
     const measurements = new Measurements();
@@ -455,7 +459,9 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
         if (paintOnly) { for (const g of e.glyphs) g.setPaint(next.color, next.alpha); }
         else e.textDirty = true;
       }
-      if (e.order !== index) { e.order = index; rebuilt.add(e); actions.push(() => { e.item?.destroy(); e.item = null; clearGlyphs(e); }); }
+      // Paint order moved (content inserted before it, a page swap): re-layer
+      // in place. Rebuilding would drop the element off the GPU for frames.
+      if (e.order !== index) { e.order = index; actions.push(() => { e.item?.setLayer(10 + index); for (const g of e.glyphs) g.setLayer(10 + index); }); }
       if (e.kind === "box" && e.box && e.item) e.item.setUni(boxUni(e.box, e.geometry.rect));
       if (e.kind === "media") {
         const img = e.el as HTMLImageElement;
@@ -469,7 +475,7 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     });
     rectReads = measurements.reads;
     for (const e of wasActive) {
-      if (!e.supported || rebuilt.has(e) || !e.el.isConnected || e.kind === "text" && e.textDirty) continue;
+      if (!e.supported || !e.el.isConnected || e.kind === "text" && e.textDirty) continue;
       e.paint.hide(); e.ownStyle = e.el.style.cssText;
     }
     for (const action of actions) action();

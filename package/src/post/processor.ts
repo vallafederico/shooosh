@@ -22,6 +22,10 @@ declare const __SHOOOSH_GL__: boolean;
  * Freeze a frame for transitions: `await post.freeze()` holds the next
  * frame's scene; effects mix it with the live one; `post.release()` drops it.
  *
+ * Overlay stage: items rendered with `{ overlay: true }` (persistent chrome)
+ * are composited over the scene after the effects marked `beforeOverlay` and
+ * before the rest; the frozen frame is the scene alone.
+ *
  * No named package presets (bloom/bw/noise). Copy shaders from
  * examples/post-shaders.ts. `effects.custom` + createScene({ post }) is thin
  * sugar for the same author-supplied snippets.
@@ -62,6 +66,8 @@ export type FragmentEffectOptions = {
   /** WGSL `applyEffect` — used on the WebGPU backend. */
   fragmentShaderWgsl?: string;
   passes?: number;
+  /** Run before the overlay stage is composited (see PostEffect.beforeOverlay). */
+  beforeOverlay?: boolean;
   textureUniforms?: PostEffect["textureUniforms"];
   uni?: UniValues;
 };
@@ -94,8 +100,16 @@ export class PostProcessor {
     // present would leave the canvas blank for those frames.
     const subscribe = () => {
       if (this.destroyed || this.unsubscribe) return;
-      this.unsubscribe = engine.onPostRender((frame) => this.onPostRender(frame));
-      engine.requestFrame();
+      const start = () => {
+        if (this.destroyed || this.unsubscribe) return;
+        this.unsubscribe = engine.onPostRender((frame) => this.onPostRender(frame));
+        engine.requestFrame();
+      };
+      // Compiled first: the chain's first frame already composites
+      // everything (scene, overlay, effects) instead of a partial picture.
+      const prewarm = this.backend?.prewarm?.(engine, this.effects);
+      if (prewarm) void prewarm.catch(() => {}).then(start);
+      else start();
     };
     if (this.ensureBackend(engine.backend, subscribe)) subscribe();
   }
@@ -119,6 +133,7 @@ export class PostProcessor {
       fragmentShader: options.fragmentShader,
       fragmentShaderWgsl: options.fragmentShaderWgsl,
       passes: options.passes ?? 1,
+      beforeOverlay: options.beforeOverlay,
       textureUniforms: options.textureUniforms,
       uni: options.uni,
     });
@@ -149,6 +164,9 @@ export class PostProcessor {
         Boolean(effect.fragmentShaderWgsl?.trim());
       effect.kind = hasFragment ? "fragment" : null;
       this.backend?.invalidate(effect.id);
+    }
+    if (typeof next.beforeOverlay === "boolean") {
+      effect.beforeOverlay = next.beforeOverlay;
     }
     if (typeof next.passes === "number") {
       effect.passes = Math.max(1, Math.floor(next.passes));

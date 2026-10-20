@@ -11,6 +11,10 @@ Versions follow [SemVer](https://semver.org/).
 
 ### Added
 
+- Overlay stage: render subscribers with `overlay: true` (DOM bindings inside
+  `[data-sh-overlay]`) draw into their own target, composited after effects
+  marked `beforeOverlay` and before the rest. Persistent chrome stays out of
+  frozen frames and transitions, yet under later effects.
 - `EngineOptions.antialias` (WebGL2 canvas MSAA, default true). The DOM
   layer turns it off: its glyphs and boxes antialias themselves.
 - `createPostProcessor({ engine })`: post-process an engine created directly,

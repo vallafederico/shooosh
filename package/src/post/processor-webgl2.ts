@@ -12,10 +12,20 @@
  * Docs: docs/site-patterns.md · skill shooosh-post · examples/post-shaders.ts
  */
 
-import type { EnginePostFrame } from "../engine/engine";
+import type { EnginePostFrame, WebGLEngine } from "../engine/engine";
 import { compileProgramAsync, type AsyncProgram } from "../shaders/compile";
 import { createFullscreenTriangle, createProgram, FULLSCREEN_VERTEX_SOURCE } from "./gl-util";
-import type { FrozenRequest, InternalEffect, PostBackend } from "./types";
+import { createInternalEffect, type FrozenRequest, type InternalEffect, type PostBackend } from "./types";
+
+/** The overlay stage over its input (premultiplied `over`), as a built-in effect. */
+const OVERLAY_EFFECT = createInternalEffect({
+  id: "__shooosh_overlay",
+  fragmentShader: `vec4 applyEffect(vec4 color, vec2 uv, vec2 resolution, vec4 uni[4]) {
+  vec4 o = overlay(uv);
+  return o + color * (1.0 - o.a);
+}
+`,
+});
 
 // ---------------------------------------------------------------------------
 // Orientation contract
@@ -379,6 +389,7 @@ class WebGl2PostBackend implements PostBackend {
     effect: InternalEffect,
     frozenTexture: WebGLTexture,
     frozenFlip: boolean,
+    overlayTexture: WebGLTexture,
   ) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, outputFramebuffer);
     gl.viewport(0, 0, width, height);
@@ -415,7 +426,7 @@ class WebGl2PostBackend implements PostBackend {
     {
       if (!this.uNamedLocs.has(program)) this.uNamedLocs.set(program, new Map());
       const namedMap = this.uNamedLocs.get(program)!;
-      for (const name of ["uFrozen", "uFrozenFlip"]) {
+      for (const name of ["uFrozen", "uFrozenFlip", "uOverlay"]) {
         if (!namedMap.has(name)) namedMap.set(name, gl.getUniformLocation(program, name));
       }
       const frozenLoc = namedMap.get("uFrozen")!;
@@ -423,6 +434,13 @@ class WebGl2PostBackend implements PostBackend {
         gl.activeTexture(gl.TEXTURE0 + unit);
         gl.bindTexture(gl.TEXTURE_2D, frozenTexture);
         gl.uniform1i(frozenLoc, unit);
+        unit += 1;
+      }
+      const overlayLoc = namedMap.get("uOverlay")!;
+      if (overlayLoc != null) {
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, overlayTexture);
+        gl.uniform1i(overlayLoc, unit);
         unit += 1;
       }
       const flipLoc = namedMap.get("uFrozenFlip")!;
@@ -495,13 +513,19 @@ uniform float uDelta;
 uniform float uPassIndex;
 uniform vec4 uUni[4];
 uniform sampler2D uFrozen;
-// 1 when this pass reads top-origin post space (the frozen frame is stored
-// bottom-origin, like the scene FBO).
+uniform sampler2D uOverlay;
+// 1 when this pass reads top-origin post space (the frozen frame and the
+// overlay stage are stored bottom-origin, like the scene FBO).
 uniform float uFrozenFlip;
 out vec4 outColor;
 
 vec4 frozen(vec2 uv) {
   return texture(uFrozen, uFrozenFlip > 0.5 ? vec2(uv.x, 1.0 - uv.y) : uv);
+}
+
+// The engine's overlay stage (transparent when there is none).
+vec4 overlay(vec2 uv) {
+  return texture(uOverlay, uFrozenFlip > 0.5 ? vec2(uv.x, 1.0 - uv.y) : uv);
 }
 
 // \`uv\` as top-origin screen coordinates ((0,0) = top-left), whichever way
@@ -567,6 +591,22 @@ void main() {
     });
   }
 
+  /**
+   * Compile the chain (core programs, every effect, the overlay composite)
+   * before the processor subscribes, so its first frames already present
+   * scene + overlay.
+   */
+  async prewarm(engine: WebGLEngine, effects: InternalEffect[]) {
+    const gl = engine.gl;
+    if (!gl || this.compileState !== "idle") return;
+    const compiled = [...effects, OVERLAY_EFFECT];
+    this.beginCompile(gl, compiled);
+    const started = performance.now();
+    while (!this.pollCompile(gl, compiled) && performance.now() - started < 2000) {
+      await new Promise((resolve) => setTimeout(resolve, 16));
+    }
+  }
+
   render(frame: EnginePostFrame, effects: InternalEffect[], frozen: FrozenRequest) {
     const gl = frame.gl;
     const input = frame.inputTexture;
@@ -606,12 +646,13 @@ void main() {
       }
       return false;
     };
+    const compiled = [...effects, OVERLAY_EFFECT];
     if (this.compileState === "idle") {
-      this.beginCompile(gl, effects);
+      this.beginCompile(gl, compiled);
       return presentWhileCompiling();
     }
     if (this.compileState === "compiling") {
-      if (!this.pollCompile(gl, effects)) return presentWhileCompiling();
+      if (!this.pollCompile(gl, compiled)) return presentWhileCompiling();
       // pollCompile transitioned to 'ready'; fall through to render.
     }
 
@@ -627,6 +668,7 @@ void main() {
       captured = true;
     }
     const frozenTexture = (frozen.active || captured) && this.frozenTarget ? this.frozenTarget.texture : inputTexture;
+    const overlayTexture = frame.overlayTexture?.backend === "webgl2" ? frame.overlayTexture.texture : null;
 
     const renderable = this.getRenderableEffects(effects);
     const presentRawScene = () => {
@@ -639,15 +681,22 @@ void main() {
     // Flatten the chain into passes, resolving the orientation-preserving
     // program for every effect up front (drops effects that fail to compile).
     type PassEntry = { effect: InternalEffect; passIndex: number; uniValues: Float32Array };
-    const passes: PassEntry[] = [];
+    // Effects marked beforeOverlay see the scene alone; the overlay stage is
+    // composited after them; the rest see scene + overlay.
+    const before: PassEntry[] = [];
+    const after: PassEntry[] = [];
     for (const effect of renderable) {
       if (!this.resolveFragmentProgram(gl, effect, false)) continue;
       const uniValues = effect.uniWatch.toFloat32(16);
       const passCount = Math.max(1, Math.floor(effect.passes ?? 1));
       for (let pass = 0; pass < passCount; pass++) {
-        passes.push({ effect, passIndex: pass, uniValues });
+        (effect.beforeOverlay ? before : after).push({ effect, passIndex: pass, uniValues });
       }
     }
+    const composite = overlayTexture && this.resolveFragmentProgram(gl, OVERLAY_EFFECT, false)
+      ? [{ effect: OVERLAY_EFFECT, passIndex: 0, uniValues: OVERLAY_EFFECT.uniWatch.toFloat32(16) }]
+      : [];
+    const passes: PassEntry[] = [...before, ...composite, ...after];
 
     // No effects to run: present the raw scene with an orientation-preserving
     // copy — never leave the canvas black.
@@ -674,6 +723,7 @@ void main() {
         only.effect,
         frozenTexture,
         false,
+        overlayTexture ?? inputTexture,
       );
       return captured;
     }
@@ -716,6 +766,7 @@ void main() {
         frozenTexture,
         // Only the first pass reads the bottom-origin scene FBO.
         !isFirst,
+        overlayTexture ?? inputTexture,
       );
       if (target) {
         sourceTexture = target.texture;

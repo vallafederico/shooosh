@@ -120,10 +120,15 @@ export function mergeClearColor(
 }
 
 export type SubscriberRegistry<RenderCb, PostCb> = {
-  subscribeRender: (callback: RenderCb, options?: { layer?: number }) => () => void;
+  subscribeRender: (callback: RenderCb, options?: { layer?: number; overlay?: boolean }) => () => void;
   subscribePostRender: (callback: PostCb) => () => void;
-  /** Sorted by layer then insertion order; cache rebuilt lazily. */
-  getSortedRenderSubscribers: () => Array<{ callback: RenderCb }>;
+  /**
+   * Sorted by layer then insertion order; cache rebuilt lazily. `"scene"` /
+   * `"overlay"` pick one stage; with no stage, overlay subscribers come last
+   * (on top), for frames without a separate overlay target.
+   */
+  getSortedRenderSubscribers: (stage?: "scene" | "overlay") => Array<{ callback: RenderCb }>;
+  hasOverlaySubscribers: () => boolean;
   hasPostSubscribers: () => boolean;
   forEachPost: (fn: (callback: PostCb) => void) => void;
   clear: () => void;
@@ -136,7 +141,7 @@ export type SubscriberRegistry<RenderCb, PostCb> = {
 export function createSubscriberRegistry<RenderCb, PostCb>(
   onSubscribe: () => void,
 ): SubscriberRegistry<RenderCb, PostCb> {
-  type Entry = { id: number; layer: number; order: number; callback: RenderCb };
+  type Entry = { id: number; layer: number; order: number; overlay: boolean; callback: RenderCb };
 
   let nextId = 1;
   let nextOrder = 0;
@@ -148,7 +153,7 @@ export function createSubscriberRegistry<RenderCb, PostCb>(
     subscribeRender: (callback, options = {}) => {
       const id = nextId++;
       const layer = Number.isFinite(options.layer) ? (options.layer as number) : 0;
-      renderSubscribers.set(id, { id, layer, order: nextOrder++, callback });
+      renderSubscribers.set(id, { id, layer, order: nextOrder++, overlay: Boolean(options.overlay), callback });
       sortedCache = null;
       onSubscribe();
       return () => {
@@ -163,14 +168,21 @@ export function createSubscriberRegistry<RenderCb, PostCb>(
         postRenderSubscribers.delete(callback);
       };
     },
-    getSortedRenderSubscribers: () => {
+    getSortedRenderSubscribers: (stage) => {
       if (!sortedCache) {
         sortedCache = Array.from(renderSubscribers.values()).sort((a, b) => {
+          if (a.overlay !== b.overlay) return a.overlay ? 1 : -1;
           if (a.layer !== b.layer) return a.layer - b.layer;
           return a.order - b.order;
         });
       }
-      return sortedCache;
+      if (!stage) return sortedCache;
+      const overlay = stage === "overlay";
+      return sortedCache.filter((entry) => entry.overlay === overlay);
+    },
+    hasOverlaySubscribers: () => {
+      for (const entry of renderSubscribers.values()) if (entry.overlay) return true;
+      return false;
     },
     hasPostSubscribers: () => postRenderSubscribers.size > 0,
     forEachPost: (fn) => postRenderSubscribers.forEach(fn),

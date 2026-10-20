@@ -19,7 +19,8 @@
  * Docs: docs/site-patterns.md · skill shooosh-post · examples/post-shaders.ts
  */
 
-import type { EnginePostFrame, WebGpuRenderTarget } from "../engine/engine";
+import type { EnginePostFrame, WebGLEngine, WebGpuRenderTarget } from "../engine/engine";
+import { getGpuInternals } from "../engine/gpu-internals";
 import {
   getGpuPostFrame,
   GPU_BUFFER_USAGE,
@@ -55,10 +56,16 @@ const POST_PREAMBLE = `struct Uni {
 
 ${wgslFullscreenPreamble("uTexture")}
 @group(0) @binding(3) var uFrozen: texture_2d<f32>;
+@group(0) @binding(4) var uOverlay: texture_2d<f32>;
 
 /** The frame held by \`freeze()\` (the live scene when none is), screen-aligned. */
 fn frozen(uv: vec2f) -> vec4f {
   return textureSample(uFrozen, uSampler, uv);
+}
+
+/** The engine's overlay stage (transparent when there is none). */
+fn overlay(uv: vec2f) -> vec4f {
+  return textureSample(uOverlay, uSampler, uv);
 }
 
 /** \`uv\` as top-origin screen coordinates (already so on WebGPU). */
@@ -80,6 +87,13 @@ export function wrapWgslPostEffect(source: string) {
   const stripped = source.replace(/\r/g, "").replace(/@fragment\s+/g, "");
   return `${POST_PREAMBLE}${stripped}\n${POST_ENTRY}`;
 }
+
+/** The overlay stage over its input (premultiplied \`over\`). */
+const OVERLAY_EFFECT = `fn applyEffect(color: vec4f, uv: vec2f, resolution: vec2f, uni: Uni) -> vec4f {
+  let o = overlay(uv);
+  return o + color * (1.0 - o.a);
+}
+`;
 
 /** Pass-through plumbing when the chain has no author effects yet. */
 const COPY_EFFECT = `fn applyEffect(color: vec4f, uv: vec2f, resolution: vec2f, uni: Uni) -> vec4f {
@@ -116,6 +130,7 @@ class WebGpuPostBackend implements PostBackend {
   private scratch = new Float32Array(UNIFORM_FLOATS);
   private warnedOnce = new Set<string>();
   private lastSceneView: unknown = null;
+  private lastOverlayView: unknown = null;
   private frozenTarget: (PingPongTarget & { width: number; height: number }) | null = null;
   /** Bumped per capture: bind groups that sample the frozen frame key on it. */
   private frozenGeneration = 0;
@@ -180,6 +195,7 @@ class WebGpuPostBackend implements PostBackend {
         { binding: 1, visibility: GPU_SHADER_STAGE.FRAGMENT, sampler: { type: "filtering" } },
         { binding: 2, visibility: GPU_SHADER_STAGE.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
         { binding: 3, visibility: GPU_SHADER_STAGE.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 4, visibility: GPU_SHADER_STAGE.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
       ],
     });
     this.pipelineLayout = device.createPipelineLayout({
@@ -188,6 +204,7 @@ class WebGpuPostBackend implements PostBackend {
     });
     this.sampler = createLinearClampSampler(device, "post-sampler");
     this.corePrograms.set("copy", this.compile(COPY_EFFECT, "post:copy"));
+    this.corePrograms.set("overlay", this.compile(OVERLAY_EFFECT, "post:overlay"));
   }
 
   private compile(effectSource: string, label: string) {
@@ -285,8 +302,10 @@ class WebGpuPostBackend implements PostBackend {
     view: GpuTextureView,
     frozenKey: string,
     frozenView: GpuTextureView,
+    overlayKey: string,
+    overlayView: GpuTextureView,
   ) {
-    const cacheKey = `${key}|${sourceKey}|${frozenKey}`;
+    const cacheKey = `${key}|${sourceKey}|${frozenKey}|${overlayKey}`;
     let group = this.bindGroups.get(cacheKey);
     if (!group) {
       group = this.device!.createBindGroup({
@@ -297,6 +316,7 @@ class WebGpuPostBackend implements PostBackend {
           { binding: 1, resource: this.sampler! },
           { binding: 2, resource: view },
           { binding: 3, resource: frozenView },
+          { binding: 4, resource: overlayView },
         ],
       });
       this.bindGroups.set(cacheKey, group);
@@ -330,6 +350,22 @@ class WebGpuPostBackend implements PostBackend {
     return effect?.uniWatch.toFloat32(16) ?? null;
   }
 
+  /**
+   * Compile the core pipelines (and every effect) before the processor
+   * subscribes, so its first frames already present scene + overlay.
+   */
+  async prewarm(engine: WebGLEngine, effects: InternalEffect[]) {
+    const internals = getGpuInternals(engine);
+    if (!internals) return;
+    this.ensureDevice(internals.device as GpuDevice, internals.format);
+    for (const effect of effects) if (effect.kind === "fragment") this.resolveEffectPipeline(effect);
+    const programs = () => [...this.corePrograms.values(), ...this.effectPrograms.values()];
+    const started = performance.now();
+    while (programs().some((program) => { program.poll(); return program.status() === "compiling"; }) && performance.now() - started < 2000) {
+      await new Promise((resolve) => setTimeout(resolve, 16));
+    }
+  }
+
   render(frame: EnginePostFrame, effects: InternalEffect[], frozen: FrozenRequest) {
     const gpu = getGpuPostFrame();
     if (!gpu) return false;
@@ -340,13 +376,17 @@ class WebGpuPostBackend implements PostBackend {
     const width = Math.max(1, frame.canvas.width);
     const height = Math.max(1, frame.canvas.height);
     const sceneView = scene.view as GpuTextureView;
-    if (this.lastSceneView !== sceneView) {
+    const overlayTarget = frame.overlayTexture?.backend === "webgpu" ? frame.overlayTexture : null;
+    const overlayView = (overlayTarget?.view as GpuTextureView | undefined) ?? null;
+    if (this.lastSceneView !== sceneView || this.lastOverlayView !== overlayView) {
       this.bindGroups.clear();
       this.lastSceneView = sceneView;
+      this.lastOverlayView = overlayView;
     }
 
     const copyPipeline = this.corePrograms.get("copy")?.poll() ?? null;
-    if (!copyPipeline) {
+    const overlayPipeline = this.corePrograms.get("overlay")?.poll() ?? null;
+    if (!copyPipeline || (overlayView && !overlayPipeline)) {
       // Pipelines are still compiling (or the copy pass failed): show the scene
       // instead of an empty canvas.
       this.presentSceneDirectly(gpu.encoder, scene, gpu.getTargetTexture(), width, height);
@@ -376,7 +416,7 @@ class WebGpuPostBackend implements PostBackend {
         colorAttachments: [{ view: this.frozenTarget.view, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: "clear", storeOp: "store" }],
       });
       pass.setPipeline(copyPipeline);
-      pass.setBindGroup(0, this.getBindGroup("freeze:0", "scene", buffer, sceneView, "scene", sceneView));
+      pass.setBindGroup(0, this.getBindGroup("freeze:0", "scene", buffer, sceneView, "scene", sceneView, "none", sceneView));
       pass.draw(3);
       pass.end();
       captured = true;
@@ -384,8 +424,14 @@ class WebGpuPostBackend implements PostBackend {
     const holding = (frozen.active || captured) && this.frozenTarget;
     const frozenView = holding ? this.frozenTarget!.view : sceneView;
     const frozenKey = holding ? `frozen#${this.frozenGeneration}` : "scene";
+    // Without an overlay stage, binding 4 holds the scene (never sampled).
+    const overlayKey = overlayView ? "overlay" : "none";
+    const overlayBound = overlayView ?? sceneView;
 
-    const passes: ResolvedPass[] = [];
+    // Effects marked beforeOverlay see the scene alone; the overlay stage is
+    // composited after them; the rest see scene + overlay.
+    const before: ResolvedPass[] = [];
+    const after: ResolvedPass[] = [];
     for (const effect of effects) {
       // Compile disabled effects too, so enabling one never waits on WGSL.
       if (!effect.enabled && effect.kind === "fragment" && !this.failedEffects.has(effect.id)) {
@@ -409,7 +455,7 @@ class WebGpuPostBackend implements PostBackend {
       if (!pipeline) continue;
       const passCount = Math.max(1, Math.floor(effect.passes ?? 1));
       for (let index = 0; index < passCount; index++) {
-        passes.push({
+        (effect.beforeOverlay ? before : after).push({
           effect,
           pipeline,
           passIndex: index,
@@ -418,6 +464,13 @@ class WebGpuPostBackend implements PostBackend {
       }
     }
 
+    const passes: ResolvedPass[] = [
+      ...before,
+      ...(overlayView && overlayPipeline
+        ? [{ effect: null, pipeline: overlayPipeline, passIndex: 0, key: "overlay:0" }]
+        : []),
+      ...after,
+    ];
     if (passes.length === 0) {
       passes.push({
         effect: null,
@@ -441,7 +494,7 @@ class WebGpuPostBackend implements PostBackend {
       const values = this.fragmentUniforms(entry.effect);
       const buffer = this.getUniformBuffer(entry.key);
       this.writeUniforms(buffer, values, width, height, frame, entry.passIndex);
-      const bindGroup = this.getBindGroup(entry.key, sourceKey, buffer, sourceView, frozenKey, frozenView);
+      const bindGroup = this.getBindGroup(entry.key, sourceKey, buffer, sourceView, frozenKey, frozenView, overlayKey, overlayBound);
 
       const pass = gpu.encoder.beginRenderPass({
         label: `post-${entry.key}`,

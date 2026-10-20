@@ -83,6 +83,8 @@ export type EngineFrame = {
 export type EnginePostFrame = {
   canvas: HTMLCanvasElement;
   inputTexture: RenderTarget;
+  /** The overlay stage this frame (same size and orientation as the scene), or null. */
+  overlayTexture?: RenderTarget | null;
   clearColor: ClearColor;
   now: number;
   delta: number;
@@ -97,6 +99,13 @@ export type PostRenderCallback = (frame: EnginePostFrame) => void;
 export type RenderSubscriptionOptions = {
   /** Lower layers render first. Defaults to 0. */
   layer?: number;
+  /**
+   * Render into the overlay stage: with post subscribers, a separate target
+   * that the post chain composites over the scene after `beforeOverlay`
+   * effects (persistent chrome a page transition must not touch); without,
+   * on top of the scene.
+   */
+  overlay?: boolean;
 };
 
 export type EngineOptions = {

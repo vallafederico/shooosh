@@ -21,6 +21,8 @@ import { createPendingAttachQueue } from "./pending-attach";
 export type PrimitiveLifecycle<TRenderer> = {
   /** The backend renderer, once a frame produced one. */
   getRenderer: () => TRenderer | null;
+  /** Move to another render layer, keeping the renderer and its resources. */
+  setLayer: (layer: number) => void;
   destroy: () => void;
 };
 
@@ -37,6 +39,8 @@ export function createPrimitiveLifecycle<
   onError?: (error: unknown) => void;
   /** Render layer for engine.onRender. */
   layer: number;
+  /** Render in the engine's overlay stage (see RenderSubscriptionOptions). */
+  overlay?: boolean;
   /** Build the backend renderer. Return null while the gpu-* chunk loads. */
   createRenderer: (frame: EngineFrame) => TRenderer | null;
   /** Runs once right after the renderer is created (flush queued updates). */
@@ -49,37 +53,38 @@ export function createPrimitiveLifecycle<
   let canvas: HTMLCanvasElement | null = null;
   let destroyed = false;
 
+  let layer = options.layer;
+  const render = (frame: EngineFrame) => {
+    if (destroyed) return;
+
+    if (!canvas) {
+      canvas = frame.canvas;
+    }
+    if (canvas !== frame.canvas) {
+      return;
+    }
+
+    if (!renderer) {
+      try {
+        renderer = options.createRenderer(frame);
+      } catch (error) {
+        if (!options.onError) throw error;
+        options.onError(error);
+        return;
+      }
+      if (!renderer) return;
+      options.onRendererCreated?.(renderer);
+    }
+
+    options.renderFrame(renderer, frame);
+  };
+  const subscribe = () =>
+    (options.engine ?? getDefaultEngine())!.onRender(render, { layer, overlay: options.overlay });
+
   const entry: PendingEntry = {
     attach() {
       if (destroyed || unsubscribeRender) return;
-
-      unsubscribeRender = (options.engine ?? getDefaultEngine())!.onRender(
-        (frame) => {
-          if (destroyed) return;
-
-          if (!canvas) {
-            canvas = frame.canvas;
-          }
-          if (canvas !== frame.canvas) {
-            return;
-          }
-
-          if (!renderer) {
-            try {
-              renderer = options.createRenderer(frame);
-            } catch (error) {
-              if (!options.onError) throw error;
-              options.onError(error);
-              return;
-            }
-            if (!renderer) return;
-            options.onRendererCreated?.(renderer);
-          }
-
-          options.renderFrame(renderer, frame);
-        },
-        { layer: options.layer },
-      );
+      unsubscribeRender = subscribe();
     },
   };
 
@@ -91,6 +96,13 @@ export function createPrimitiveLifecycle<
 
   return {
     getRenderer: () => renderer,
+    setLayer(next) {
+      if (next === layer) return;
+      layer = next;
+      if (!unsubscribeRender || destroyed) return;
+      unsubscribeRender();
+      unsubscribeRender = subscribe();
+    },
     destroy() {
       destroyed = true;
       unsubscribeRender?.();

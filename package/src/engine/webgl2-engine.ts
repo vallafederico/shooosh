@@ -63,6 +63,8 @@ export function createWebGl2Engine(
 
   let clearColor = baseClearColor;
   let sceneTarget: WebGl2RenderTarget | null = null;
+  /** The overlay stage (`onRender(…, { overlay: true })`), when post runs. */
+  let overlayTarget: WebGl2RenderTarget | null = null;
 
   const createRenderTarget = (width: number, height: number): WebGl2RenderTarget => {
     const texture = gl.createTexture();
@@ -153,6 +155,11 @@ export function createWebGl2Engine(
     return sceneTarget;
   };
 
+  const ensureOverlayTarget = () => {
+    overlayTarget = ensureSizedTarget(canvas, overlayTarget, createRenderTarget);
+    return overlayTarget;
+  };
+
   const subscribers = createSubscriberRegistry<RenderCallback, PostRenderCallback>(
     () => loop.requestFrame(),
   );
@@ -167,6 +174,8 @@ export function createWebGl2Engine(
       canvas.height = height;
       sceneTarget?.destroy();
       sceneTarget = null;
+      overlayTarget?.destroy();
+      overlayTarget = null;
     }
 
     gl.viewport(0, 0, canvas.width, canvas.height);
@@ -182,6 +191,9 @@ export function createWebGl2Engine(
   const renderAt = (now: number, delta: number) => {
     const hasPost = subscribers.hasPostSubscribers();
     const scene = hasPost ? ensureSceneTarget() : null;
+    // With post, overlay subscribers get their own target for the chain to
+    // composite; without, they draw last into the same framebuffer.
+    const overlay = scene && subscribers.hasOverlaySubscribers() ? ensureOverlayTarget() : null;
     if (scene) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, scene.framebuffer);
     } else {
@@ -206,13 +218,25 @@ export function createWebGl2Engine(
       delta,
       backend: "webgl2",
     };
-    subscribers.getSortedRenderSubscribers().forEach(({ callback }) => {
-      try {
-        callback(frame);
-      } catch (error) {
-        console.warn("Render callback failed, skipping subscriber:", error);
-      }
-    });
+    const runStage = (stage: "scene" | "overlay" | undefined) =>
+      subscribers.getSortedRenderSubscribers(stage).forEach(({ callback }) => {
+        try {
+          callback(frame);
+        } catch (error) {
+          console.warn("Render callback failed, skipping subscriber:", error);
+        }
+      });
+    runStage(overlay ? "scene" : undefined);
+
+    if (overlay) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, overlay.framebuffer);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.enable(gl.DEPTH_TEST);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clearDepth(1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      runStage("overlay");
+    }
 
     if (hasPost && scene) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -222,6 +246,7 @@ export function createWebGl2Engine(
         canvas,
         gl,
         inputTexture: scene,
+        overlayTexture: overlay,
         clearColor,
         now,
         delta,
@@ -277,6 +302,8 @@ export function createWebGl2Engine(
       sizeTracker.destroy();
       sceneTarget?.destroy();
       sceneTarget = null;
+      overlayTarget?.destroy();
+      overlayTarget = null;
       subscribers.clear();
       // Release the context instead of waiting for GC — browsers cap live
       // WebGL contexts per page.

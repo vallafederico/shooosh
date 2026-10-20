@@ -39,6 +39,8 @@ export type MsdfGlyphsOptions = {
   boxAspect: number;
   /** Render layer (default 10). Lower layers render first. */
   layer?: number;
+  /** Render in the engine's overlay stage (persistent chrome; see RenderSubscriptionOptions). */
+  overlay?: boolean;
   uni?: { value1?: number; value2?: number; value3?: number; value4?: number };
   /** Explicit engine; otherwise the default engine is used. */
   engine?: WebGLEngine;
@@ -50,6 +52,8 @@ export type MsdfGlyphsHandle = {
   setUni(next: Partial<{ value1: number; value2: number; value3: number; value4: number }>): void;
   /** Change color and/or alpha without rebuilding (a fade, a hover tint). */
   setPaint(color?: [number, number, number], alpha?: number): void;
+  /** Move to another render layer (paint order), keeping GPU resources. */
+  setLayer(layer: number): void;
   destroy(): void;
 };
 
@@ -411,6 +415,7 @@ export function createMsdfGlyphs(
     engine: options.engine,
     onError: options.onError,
     layer: options.layer ?? 10,
+    overlay: options.overlay,
     createRenderer: (frame) => {
       if ((typeof __SHOOOSH_GPU__ === "undefined" || __SHOOOSH_GPU__) && frame.backend === "webgpu") {
         const createGpuRenderer = ensureGpuGlyphsFactory(options.engine);
@@ -440,6 +445,10 @@ export function createMsdfGlyphs(
     setPaint(color, alpha) {
       currentOptions = { ...currentOptions, color: color ?? currentOptions.color, alpha: alpha ?? currentOptions.alpha };
       lifecycle.getRenderer()?.setPaint(color, alpha);
+    },
+    setLayer(layer) {
+      currentOptions = { ...currentOptions, layer };
+      lifecycle.setLayer(layer);
     },
     destroy() {
       lifecycle.destroy();

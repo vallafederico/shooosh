@@ -101,6 +101,8 @@ export async function createWebGpuEngine(
   let configuredHeight = 0;
   let preRenderSubscriberId = 1;
   let sceneTarget: WebGpuRenderTarget | null = null;
+  /** The overlay stage (`onRender(…, { overlay: true })`), when post runs. */
+  let overlayTarget: WebGpuRenderTarget | null = null;
   let depthTexture: GpuTexture | null = null;
   let depthView: GpuTextureView | null = null;
   let depthWidth = 0;
@@ -193,6 +195,11 @@ export async function createWebGpuEngine(
     return sceneTarget;
   };
 
+  const ensureOverlayTarget = () => {
+    overlayTarget = ensureSizedTarget(canvas, overlayTarget, createSceneTarget);
+    return overlayTarget;
+  };
+
   const maxCanvasDimension = (device as GpuDevice & { limits?: { maxTextureDimension2D?: number } }).limits?.maxTextureDimension2D ?? 8192;
   const resize = () => {
     const { ratio, width, height } = computeCanvasSize(canvas, options.dpr?.max, options.dpr?.scale, maxCanvasDimension);
@@ -203,6 +210,8 @@ export async function createWebGpuEngine(
       canvas.height = height;
       sceneTarget?.destroy();
       sceneTarget = null;
+      overlayTarget?.destroy();
+      overlayTarget = null;
       releaseDepth();
     }
     if (didResize || configuredWidth !== width || configuredHeight !== height) {
@@ -237,6 +246,9 @@ export async function createWebGpuEngine(
 
     const hasPost = subscribers.hasPostSubscribers();
     const scene = hasPost ? ensureSceneTarget() : null;
+    // With post, overlay subscribers get their own target for the chain to
+    // composite; without, they draw last into the same pass.
+    const overlay = scene && subscribers.hasOverlaySubscribers() ? ensureOverlayTarget() : null;
 
     // Acquired on demand: when post is not ready to draw, nothing touches the
     // canvas and the browser keeps presenting the previous frame.
@@ -285,22 +297,40 @@ export async function createWebGpuEngine(
       backend: "webgpu",
     };
 
-    runWithGpuFrame({ device, context, format, encoder, pass }, () => {
-      subscribers.getSortedRenderSubscribers().forEach(({ callback }) => {
+    const runStage = (stage: "scene" | "overlay" | undefined) =>
+      subscribers.getSortedRenderSubscribers(stage).forEach(({ callback }) => {
         try {
           callback(frame);
         } catch (error) {
           console.warn("Render callback failed, skipping subscriber:", error);
         }
       });
-    });
+
+    runWithGpuFrame({ device, context, format, encoder, pass }, () => runStage(overlay ? "scene" : undefined));
 
     pass.end();
+
+    if (overlay) {
+      const overlayPass = encoder.beginRenderPass({
+        colorAttachments: [
+          { view: overlay.view, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: "clear", storeOp: "store" },
+        ],
+        depthStencilAttachment: {
+          view: ensureDepthView(),
+          depthClearValue: 1,
+          depthLoadOp: "clear",
+          depthStoreOp: "discard",
+        },
+      });
+      runWithGpuFrame({ device, context, format, encoder, pass: overlayPass }, () => runStage("overlay"));
+      overlayPass.end();
+    }
 
     if (scene) {
       const postFrame: EnginePostFrame = {
         canvas,
         inputTexture: scene,
+        overlayTexture: overlay,
         clearColor,
         now,
         delta,
@@ -378,6 +408,8 @@ export async function createWebGpuEngine(
       sizeTracker.destroy();
       sceneTarget?.destroy();
       sceneTarget = null;
+      overlayTarget?.destroy();
+      overlayTarget = null;
       releaseDepth();
       (context as typeof context & { unconfigure?: () => void }).unconfigure?.();
       subscribers.clear();
