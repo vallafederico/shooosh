@@ -56,6 +56,7 @@ export type DomLayer = {
   destroy(): void;
 };
 
+const faceKey = (t: TextStyle) => `${t.family}|${t.weight}|${t.style}`;
 const empty: Geometry = { rect: { left: 0, top: 0, width: 0, height: 0 }, clip: null };
 const paintMode: Record<DomKind, PaintMode> = { bind: "opacity", media: "opacity", box: "box", text: "color" };
 
@@ -65,7 +66,7 @@ type CreateMsdfGlyphs = typeof import("../src/primitives/msdf-glyphs").createMsd
 type Entry = {
   el: HTMLElement; kind: DomKind; options: DomBindingOptions; handle: DomBinding;
   tracker: RectTracker; paint: PaintLease; geometry: Geometry; style: ImageStyle;
-  box?: BoxStyle; text?: TextStyle; textDirty: boolean; textKey: string; textPaintKey: string;
+  box?: BoxStyle; text?: TextStyle; textDirty: boolean; textKey: string; textPaintKey: string; layoutSig: string;
   item: ItemManager | null; glyphs: MsdfGlyphsHandle[]; texture: TextureLoaderResult | null; releaseTexture: () => void;
   source: string; rasterSize: number; generation: number; loading: boolean; failed: boolean; supported: boolean;
   state: DomBindingState; reason?: string; resolve: (result: DomReadyResult) => void;
@@ -122,6 +123,35 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     dirty = true; for (const e of entries.values()) e.tracker.invalidate();
     engine.requestFrame();
   };
+  // Style-only changes (hover, focus, class/style toggles, transitions): no
+  // layout invalidation, and only the bindings under `scope` re-read their
+  // style (null: all of them). Text is repacked only if its face or box
+  // changed, so a pointer crossing the page never re-measures every glyph.
+  let styleAll = false;
+  const styleScopes = new Set<Element>();
+  const invalidateStyle = (scope: Element | null) => {
+    if (destroyed || unavailable) return;
+    if (!scope || scope === document.documentElement || scope === document.body) styleAll = true;
+    else styleScopes.add(scope);
+    for (const e of entries.values()) e.tracker.invalidate();
+    engine.requestFrame();
+  };
+  /** The topmost element whose :hover/:focus-within changed moving from `to`'s chain off `from`'s. */
+  const changedRoot = (from: EventTarget | null, to: EventTarget | null): Element | null | undefined => {
+    if (!(from instanceof Element)) return undefined;
+    if (!(to instanceof Node)) return null;
+    if (from.contains(to)) return undefined;
+    let node: Element = from;
+    while (node.parentElement && !node.parentElement.contains(to)) node = node.parentElement;
+    return node;
+  };
+  const crossing = (event: Event) => {
+    const { target, relatedTarget } = event as PointerEvent;
+    for (const scope of [changedRoot(target, relatedTarget), changedRoot(relatedTarget, target)]) {
+      if (scope !== undefined) invalidateStyle(scope);
+    }
+  };
+  const leaving = (event: Event) => { if (!(event as PointerEvent).relatedTarget) invalidateStyle(null); };
   const remove = (e: Entry) => {
     if (e.state === "disposed") return;
     e.generation++; e.cleanup(); restore(e); e.item?.destroy(); clearGlyphs(e); e.releaseTexture();
@@ -287,8 +317,16 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
 
   const ro = new ResizeObserver(invalidate); ro.observe(root); ro.observe(canvas);
   const mo = new MutationObserver(records => {
-    if (records.some(r => !(r.type === "attributes" && r.attributeName === "style" &&
-      (r.target === canvas || entries.get(r.target as HTMLElement)?.ownStyle === (r.target as HTMLElement).style.cssText)))) invalidate();
+    let layout = false;
+    for (const r of records) {
+      if (r.type === "attributes" && r.attributeName === "style" &&
+        (r.target === canvas || entries.get(r.target as HTMLElement)?.ownStyle === (r.target as HTMLElement).style.cssText)) continue;
+      // Class and inline style changes restyle their subtree; content and
+      // other attributes (src, hidden, …) can move layout.
+      if (r.type === "attributes" && (r.attributeName === "class" || r.attributeName === "style")) invalidateStyle(r.target as Element);
+      else layout = true;
+    }
+    if (layout) invalidate();
   });
   mo.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true,
     attributeFilter: ["style", "class", "hidden", "src", "srcset", "sizes", "media", "open"] });
@@ -300,8 +338,12 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
   listen(document, "scroll", engine.requestFrame, true);
   for (const event of ["resize", "pageshow"]) listen(window, event, invalidate);
   listen(document, "load", invalidate, true);
-  for (const event of ["pointerover", "pointerout", "focusin", "focusout", "transitionrun", "transitionend", "transitioncancel", "animationstart", "animationend", "animationcancel"])
-    listen(document, event, invalidate, true);
+  listen(document, "pointerover", crossing, true);
+  listen(document, "focusin", crossing, true);
+  listen(document, "pointerout", leaving, true);
+  listen(document, "focusout", leaving, true);
+  for (const event of ["transitionrun", "transitionend", "transitioncancel", "animationstart", "animationend", "animationcancel"])
+    listen(document, event, (e: Event) => invalidateStyle(e.target instanceof Element ? e.target : null), true);
   if (document.fonts) listen(document.fonts, "loadingdone", invalidate);
   if (window.visualViewport) { listen(window.visualViewport, "resize", invalidate); listen(window.visualViewport, "scroll", engine.requestFrame); }
   const lose = () => {
@@ -352,44 +394,64 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     const moving = leases > 0 || document.getAnimations().some(a => a.playState === "running" &&
       a.effect instanceof KeyframeEffect && a.effect.target instanceof Element &&
       [...entries.keys()].some(el => a.effect instanceof KeyframeEffect && a.effect.target instanceof Element && a.effect.target.contains(el)));
-    const restyle = dirty || moving;
-    // A running fade restyles every frame without changing layout: text then
+    const current = [...entries.values()];
+    // Full restyle on layout changes, `<html>`/`<body>` class toggles and
+    // running animations; otherwise only the bindings under the changed
+    // elements (hover, focus, a class on one card).
+    const restyleAll = dirty || styleAll || moving;
+    const scopes = [...styleScopes];
+    const targets = restyleAll ? current : scopes.length ? current.filter(e => scopes.some(s => s.contains(e.el))) : [];
+    const restyled = new Set(targets);
+    // A running fade or a hover restyles without changing layout: text then
     // only needs new paint, not another per-character measurement.
     const layoutStable = !dirty && leases === 0;
-    dirty = false;
+    dirty = false; styleAll = false; styleScopes.clear();
     const styles = new Map<Element, CSSStyleDeclaration>();
-    const current = [...entries.values()];
     // Restyling reads the DOM's own paint, so active bindings show it for the
     // read and hide it again after (below): unchanged ones stay on the GPU
     // whether or not they are on screen this frame.
-    const wasActive = restyle ? current.filter(e => e.state === "active" && e.kind !== "bind") : [];
+    const wasActive = targets.filter(e => e.state === "active" && e.kind !== "bind");
     const rebuilt = new Set<Entry>();
-    if (restyle) for (const e of current) restore(e);
-    const ordered = restyle ? orderDomPaint(current, styles) : current.sort((a, b) => a.order - b.order);
+    for (const e of targets) restore(e);
+    const ordered = restyleAll ? orderDomPaint(current, styles) : current.sort((a, b) => a.order - b.order);
     const measurements = new Measurements();
     canvasRect = measurements.rect(canvas);
     const scroll = { x: window.scrollX, y: window.scrollY };
     const actions: Array<() => void> = [];
     ordered.forEach((e, index) => {
       if (!e.el.isConnected || !root.contains(e.el)) { actions.push(() => remove(e)); return; }
-      if (restyle) {
+      let previousText: typeof e.text | undefined;
+      const previousRect = e.geometry.rect;
+      if (restyled.has(e)) {
         const result = readStyle(e.el, e.tracker, e.kind, styles);
         const fragment = e.options.shaders?.fragment ?? e.options.shaders?.wgsl;
         if (fragment && /^\s*#version/.test(fragment)) result.reason = "DOM adapter shaders must be authored in WGSL";
-        const previousText = e.text;
+        previousText = e.text;
+        if (e.kind === "text") {
+          const cs = styles.get(e.el) ?? getComputedStyle(e.el);
+          const sig = [cs.fontSize, cs.letterSpacing, cs.wordSpacing, cs.textTransform, cs.lineHeight, cs.fontStretch, cs.fontVariant].join("|");
+          if (sig !== e.layoutSig) { e.layoutSig = sig; previousText = undefined; }
+        }
         e.style = result.image; e.box = result.box; e.text = result.text; e.supported = !result.reason;
         if (result.reason) actions.push(() => fallback(e, result.reason!));
         e.tracker.invalidate();
-        if (e.kind === "text") {
-          const next = result.text;
-          const paintOnly = layoutStable && !!next && !!previousText && e.glyphs.length > 0 &&
-            next.family === previousText.family && next.weight === previousText.weight && next.style === previousText.style;
-          if (paintOnly) { for (const g of e.glyphs) g.setPaint(next.color, next.alpha); }
-          else e.textDirty = true;
-        }
         // Box fill and radii reach the shader through setUni below; the item stays.
       }
       e.geometry = e.tracker.read(scroll, measurements, moving);
+      if (restyled.has(e) && e.kind === "text") {
+        const next = e.text;
+        // Same face and box, same page-pixel phase (baselines snap to device
+        // pixels in page space): the packed glyphs are still exact.
+        const dpr = window.devicePixelRatio || 1;
+        const phase = (v: number) => Math.round(((v * dpr) % 1 + 1) % 1 * 64);
+        const r = e.geometry.rect;
+        const sameBox = Math.abs(r.width - previousRect.width) < 0.01 && Math.abs(r.height - previousRect.height) < 0.01 &&
+          phase(r.left + scroll.x) === phase(previousRect.left + scroll.x) && phase(r.top + scroll.y) === phase(previousRect.top + scroll.y);
+        const paintOnly = layoutStable && !!next && !!previousText && e.glyphs.length > 0 && sameBox &&
+          faceKey(next) === faceKey(previousText);
+        if (paintOnly) { for (const g of e.glyphs) g.setPaint(next.color, next.alpha); }
+        else e.textDirty = true;
+      }
       if (e.order !== index) { e.order = index; rebuilt.add(e); actions.push(() => { e.item?.destroy(); e.item = null; clearGlyphs(e); }); }
       if (e.kind === "box" && e.box && e.item) e.item.setUni(boxUni(e.box, e.geometry.rect));
       if (e.kind === "media") {
@@ -421,7 +483,7 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     const e: Entry = { el, kind, options: { ...bindingOptions, uni: { ...bindingOptions.uni } },
       handle: null!, tracker: new RectTracker(el), paint: new PaintLease(el, paintMode[kind]), geometry: empty,
       style: { fit: "stretch", position: [0.5, 0.5] }, item: null, glyphs: [], texture: null, releaseTexture: () => {},
-      textDirty: true, textKey: "", textPaintKey: "", source: "", rasterSize: 0, generation: 0, loading: false, failed: false, supported: false,
+      textDirty: true, textKey: "", textPaintKey: "", layoutSig: "", source: "", rasterSize: 0, generation: 0, loading: false, failed: false, supported: false,
       state: "preparing", resolve, ownStyle: el.style.cssText, order: -1, cleanup: () => {} };
     const onError = () => { e.generation++; e.failed = true; fallback(e, "Native image failed to load"); };
     if (kind === "media") { el.addEventListener("error", onError); e.cleanup = () => el.removeEventListener("error", onError); }
