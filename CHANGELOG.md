@@ -27,6 +27,10 @@ Versions follow [SemVer](https://semver.org/).
 
 ### Fixed
 
+- Media textures outlive their bindings by 2 s (`createResourceCache`
+  `graceMs`): an image re-marked or remounted picks its texture back up
+  instead of decoding and uploading again (a logo dropped for one frame could
+  stay "preparing", the browser's copy showing).
 - MSDF glyph coverage is box-filtered from four sub-pixel samples on both
   backends: strokes thinner than a pixel no longer render up to 7% heavier
   than the browser's own text at 1×.

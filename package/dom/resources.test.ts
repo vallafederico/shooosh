@@ -19,3 +19,13 @@ test("a cancelled upload is destroyed on arrival and cannot replace a newer leas
   completions[1]!({ destroy() { destroyed++; } }); await next.ready;
   expect(destroyed).toBe(1); next.release(); expect(destroyed).toBe(2);
 });
+test("within the grace period a released resource is reused, then destroyed", async () => {
+  let loads = 0, destroyed = 0;
+  const cache = createResourceCache(async () => { loads++; return { destroy() { destroyed++; } }; }, { graceMs: 20 });
+  const a = cache.acquire("a"); const first = await a.ready; a.release();
+  expect(destroyed).toBe(0);
+  const b = cache.acquire("a"); expect(await b.ready).toBe(first); expect(loads).toBe(1);
+  b.release(); await new Promise(resolve => setTimeout(resolve, 40));
+  expect(destroyed).toBe(1);
+  const c = cache.acquire("a"); await c.ready; expect(loads).toBe(2); c.release();
+});

@@ -90,11 +90,14 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
   catch (error) { options.onError?.({ element: null, error }); return null; }
   const canvas = engine.canvas;
   const entries = new Map<HTMLElement, Entry>();
-  const textures = createResourceCache((source: string) => loadTexture(source, { engine }));
+  // Media textures outlive their bindings by a moment: a re-marked or
+  // remounted image picks its texture back up instead of decoding again.
+  const MEDIA_GRACE = { graceMs: 2000 };
+  const textures = createResourceCache((source: string) => loadTexture(source, { engine }), MEDIA_GRACE);
   const vectorTextures = createResourceCache((key: string) => {
     const [source, svgRasterSize] = JSON.parse(key) as [string, number];
     return loadTexture(source, { engine, svgRasterSize, sampler: { mipmapFilter: "linear" } });
-  });
+  }, MEDIA_GRACE);
   const fontTextures = createResourceCache((source: string) => loadTexture(source, { engine, data: true }));
   const fontReleases = new Set<() => void>();
   const fonts: LoadedFont[] = [];
