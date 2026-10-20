@@ -7,7 +7,8 @@
  *   fn applyEffect(color: vec4f, uv: vec2f, resolution: vec2f, uni: Uni) -> vec4f
  *
  * Injected: `uTexture` / `uSampler` (the previous pass), `uUni` (values0..3 plus
- * resolution / time / delta / passIndex). Sample with
+ * resolution / time / delta / passIndex) and `frozen(uv)` (the frame held by
+ * `freeze()`, else the live scene). Sample with
  * `textureSample(uTexture, uSampler, uv)`. `uv` is top-origin and screen-aligned,
  * so no flips are needed anywhere in the chain.
  *
@@ -22,6 +23,7 @@ import type { EnginePostFrame, WebGpuRenderTarget } from "../engine/engine";
 import {
   getGpuPostFrame,
   GPU_BUFFER_USAGE,
+  GPU_SHADER_STAGE,
   GPU_TEXTURE_USAGE,
   type GpuBindGroup,
   type GpuBuffer,
@@ -33,12 +35,8 @@ import {
   type GpuTextureView,
 } from "../engine/gpu-api";
 import { compileGpuPipeline, type GpuProgram } from "../shaders/gpu-compile";
-import {
-  createFullscreenBindGroupLayout,
-  createLinearClampSampler,
-  wgslFullscreenPreamble,
-} from "./gpu-util";
-import type { InternalEffect, PostBackend } from "./types";
+import { createLinearClampSampler, wgslFullscreenPreamble } from "./gpu-util";
+import type { FrozenRequest, InternalEffect, PostBackend } from "./types";
 
 /** uni (4 × vec4f) + resolution/time/delta/passIndex, padded to 16 bytes. */
 const UNIFORM_FLOATS = 24;
@@ -55,7 +53,19 @@ const POST_PREAMBLE = `struct Uni {
   passIndex: f32,
 }
 
-${wgslFullscreenPreamble("uTexture")}`;
+${wgslFullscreenPreamble("uTexture")}
+@group(0) @binding(3) var uFrozen: texture_2d<f32>;
+
+/** The frame held by \`freeze()\` (the live scene when none is), screen-aligned. */
+fn frozen(uv: vec2f) -> vec4f {
+  return textureSample(uFrozen, uSampler, uv);
+}
+
+/** \`uv\` as top-origin screen coordinates (already so on WebGPU). */
+fn topUv(uv: vec2f) -> vec2f {
+  return uv;
+}
+`;
 
 const POST_ENTRY = `
 @fragment
@@ -106,6 +116,9 @@ class WebGpuPostBackend implements PostBackend {
   private scratch = new Float32Array(UNIFORM_FLOATS);
   private warnedOnce = new Set<string>();
   private lastSceneView: unknown = null;
+  private frozenTarget: (PingPongTarget & { width: number; height: number }) | null = null;
+  /** Bumped per capture: bind groups that sample the frozen frame key on it. */
+  private frozenGeneration = 0;
 
   invalidate(id: string) {
     this.failedEffects.delete(id);
@@ -129,6 +142,8 @@ class WebGpuPostBackend implements PostBackend {
     for (const buffer of this.uniformBuffers.values()) buffer.destroy();
     this.uniformBuffers.clear();
     this.releaseTargets();
+    this.frozenTarget?.texture.destroy();
+    this.frozenTarget = null;
     this.bindGroups.clear();
     this.failedEffects.clear();
     this.warnedOnce.clear();
@@ -157,7 +172,16 @@ class WebGpuPostBackend implements PostBackend {
     this.destroy();
     this.device = device;
     this.format = format;
-    this.bindGroupLayout = createFullscreenBindGroupLayout(device, "post-bind-layout");
+    // The fullscreen layout plus the frozen frame at binding 3.
+    this.bindGroupLayout = device.createBindGroupLayout({
+      label: "post-bind-layout",
+      entries: [
+        { binding: 0, visibility: GPU_SHADER_STAGE.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPU_SHADER_STAGE.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 2, visibility: GPU_SHADER_STAGE.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 3, visibility: GPU_SHADER_STAGE.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
+      ],
+    });
     this.pipelineLayout = device.createPipelineLayout({
       label: "post-pipeline-layout",
       bindGroupLayouts: [this.bindGroupLayout],
@@ -254,8 +278,15 @@ class WebGpuPostBackend implements PostBackend {
    * uniform buffer: queue writes land before the submit, so a shared buffer
    * would give every pass the last pass's values.
    */
-  private getBindGroup(key: string, sourceKey: string, buffer: GpuBuffer, view: GpuTextureView) {
-    const cacheKey = `${key}|${sourceKey}`;
+  private getBindGroup(
+    key: string,
+    sourceKey: string,
+    buffer: GpuBuffer,
+    view: GpuTextureView,
+    frozenKey: string,
+    frozenView: GpuTextureView,
+  ) {
+    const cacheKey = `${key}|${sourceKey}|${frozenKey}`;
     let group = this.bindGroups.get(cacheKey);
     if (!group) {
       group = this.device!.createBindGroup({
@@ -265,6 +296,7 @@ class WebGpuPostBackend implements PostBackend {
           { binding: 0, resource: { buffer } },
           { binding: 1, resource: this.sampler! },
           { binding: 2, resource: view },
+          { binding: 3, resource: frozenView },
         ],
       });
       this.bindGroups.set(cacheKey, group);
@@ -298,11 +330,11 @@ class WebGpuPostBackend implements PostBackend {
     return effect?.uniWatch.toFloat32(16) ?? null;
   }
 
-  render(frame: EnginePostFrame, effects: InternalEffect[]) {
+  render(frame: EnginePostFrame, effects: InternalEffect[], frozen: FrozenRequest) {
     const gpu = getGpuPostFrame();
-    if (!gpu) return;
+    if (!gpu) return false;
     const scene = frame.inputTexture;
-    if (scene.backend !== "webgpu") return;
+    if (scene.backend !== "webgpu") return false;
 
     this.ensureDevice(gpu.device, gpu.format);
     const width = Math.max(1, frame.canvas.width);
@@ -318,11 +350,47 @@ class WebGpuPostBackend implements PostBackend {
       // Pipelines are still compiling (or the copy pass failed): show the scene
       // instead of an empty canvas.
       this.presentSceneDirectly(gpu.encoder, scene, gpu.getTargetTexture(), width, height);
-      return;
+      return false;
     }
+
+    // Freeze: copy this frame's scene (before any effect) into the frozen
+    // target, which every pass can then sample as `frozen(uv)`.
+    let captured = false;
+    if (frozen.capture) {
+      if (!this.frozenTarget || this.frozenTarget.width !== width || this.frozenTarget.height !== height) {
+        this.frozenTarget?.texture.destroy();
+        const texture = this.device!.createTexture({
+          label: "post-frozen",
+          size: { width, height },
+          format: this.format,
+          usage: GPU_TEXTURE_USAGE.RENDER_ATTACHMENT | GPU_TEXTURE_USAGE.TEXTURE_BINDING,
+        });
+        this.frozenTarget = { texture, view: texture.createView(), width, height };
+      }
+      this.frozenGeneration += 1;
+      for (const key of [...this.bindGroups.keys()]) if (key.includes("|frozen#")) this.bindGroups.delete(key);
+      const buffer = this.getUniformBuffer("freeze:0");
+      this.writeUniforms(buffer, null, width, height, frame, 0);
+      const pass = gpu.encoder.beginRenderPass({
+        label: "post-freeze",
+        colorAttachments: [{ view: this.frozenTarget.view, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: "clear", storeOp: "store" }],
+      });
+      pass.setPipeline(copyPipeline);
+      pass.setBindGroup(0, this.getBindGroup("freeze:0", "scene", buffer, sceneView, "scene", sceneView));
+      pass.draw(3);
+      pass.end();
+      captured = true;
+    }
+    const holding = (frozen.active || captured) && this.frozenTarget;
+    const frozenView = holding ? this.frozenTarget!.view : sceneView;
+    const frozenKey = holding ? `frozen#${this.frozenGeneration}` : "scene";
 
     const passes: ResolvedPass[] = [];
     for (const effect of effects) {
+      // Compile disabled effects too, so enabling one never waits on WGSL.
+      if (!effect.enabled && effect.kind === "fragment" && !this.failedEffects.has(effect.id)) {
+        this.resolveEffectPipeline(effect);
+      }
       if (!effect.enabled || this.failedEffects.has(effect.id)) continue;
       if (effect.kind !== "fragment") {
         this.warnOnce(
@@ -373,7 +441,7 @@ class WebGpuPostBackend implements PostBackend {
       const values = this.fragmentUniforms(entry.effect);
       const buffer = this.getUniformBuffer(entry.key);
       this.writeUniforms(buffer, values, width, height, frame, entry.passIndex);
-      const bindGroup = this.getBindGroup(entry.key, sourceKey, buffer, sourceView);
+      const bindGroup = this.getBindGroup(entry.key, sourceKey, buffer, sourceView, frozenKey, frozenView);
 
       const pass = gpu.encoder.beginRenderPass({
         label: `post-${entry.key}`,
@@ -397,6 +465,7 @@ class WebGpuPostBackend implements PostBackend {
         writeIndex += 1;
       }
     });
+    return captured;
   }
 
   /** Fail-soft path: raw texture copy while the post pipelines compile. */

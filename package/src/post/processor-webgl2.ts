@@ -3,7 +3,9 @@
  *
  * How to use: PostProcessor dynamic-imports this when `frame.backend` is
  * `"webgl2"`. Effects are GLSL `applyEffect(color, uv, resolution, uni[4])`.
- * Injected: uTexture (scene), uResolution, uTime, uDelta, uPassIndex, uUni[4].
+ * Injected: uTexture (scene), uResolution, uTime, uDelta, uPassIndex, uUni[4],
+ * and `frozen(uv)`: the frame held by `freeze()` (else the live scene),
+ * screen-aligned like `texture(uTexture, uv)` in every pass.
  *
  * Compile failures disable that one effect and log — the chain keeps presenting.
  *
@@ -13,7 +15,7 @@
 import type { EnginePostFrame } from "../engine/engine";
 import { compileProgramAsync, type AsyncProgram } from "../shaders/compile";
 import { createFullscreenTriangle, createProgram, FULLSCREEN_VERTEX_SOURCE } from "./gl-util";
-import type { InternalEffect, PostBackend } from "./types";
+import type { FrozenRequest, InternalEffect, PostBackend } from "./types";
 
 // ---------------------------------------------------------------------------
 // Orientation contract
@@ -119,6 +121,10 @@ class WebGl2PostBackend implements PostBackend {
   private customMirrorPrograms = new Map<string, WebGLProgram>();
   /** Effects whose shader failed to compile — skipped, never retried. */
   private failedEffects = new Set<string>();
+  /** The frame held by `freeze()`, bottom-origin like the scene FBO. */
+  private frozenTarget: GlTarget | null = null;
+  /** Built synchronously: presents the raw scene while the chain compiles. */
+  private syncBlit: WebGLProgram | null = null;
 
   // Per-program cached uniform locations.
   private uTextureLocs = new Map<WebGLProgram, WebGLUniformLocation | null>();
@@ -152,6 +158,10 @@ class WebGl2PostBackend implements PostBackend {
       target.destroy();
     }
     this.targets = [];
+    this.frozenTarget?.destroy();
+    this.frozenTarget = null;
+    if (this.syncBlit && this.programGl) this.programGl.deleteProgram(this.syncBlit);
+    this.syncBlit = null;
     if (this.programGl) {
       const gl = this.programGl;
       if (this.programs) {
@@ -367,6 +377,8 @@ class WebGl2PostBackend implements PostBackend {
     passIndex: number,
     uniValues: Float32Array,
     effect: InternalEffect,
+    frozenTexture: WebGLTexture,
+    frozenFlip: boolean,
   ) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, outputFramebuffer);
     gl.viewport(0, 0, width, height);
@@ -399,6 +411,22 @@ class WebGl2PostBackend implements PostBackend {
         gl.uniform1i(uniformLoc, unit);
         unit += 1;
       }
+    }
+    {
+      if (!this.uNamedLocs.has(program)) this.uNamedLocs.set(program, new Map());
+      const namedMap = this.uNamedLocs.get(program)!;
+      for (const name of ["uFrozen", "uFrozenFlip"]) {
+        if (!namedMap.has(name)) namedMap.set(name, gl.getUniformLocation(program, name));
+      }
+      const frozenLoc = namedMap.get("uFrozen")!;
+      if (frozenLoc != null) {
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, frozenTexture);
+        gl.uniform1i(frozenLoc, unit);
+        unit += 1;
+      }
+      const flipLoc = namedMap.get("uFrozenFlip")!;
+      if (flipLoc != null) gl.uniform1f(flipLoc, frozenFlip ? 1 : 0);
     }
     if (!this.uResLocs.has(program)) {
       this.uResLocs.set(program, gl.getUniformLocation(program, "uResolution"));
@@ -466,7 +494,21 @@ uniform float uTime;
 uniform float uDelta;
 uniform float uPassIndex;
 uniform vec4 uUni[4];
+uniform sampler2D uFrozen;
+// 1 when this pass reads top-origin post space (the frozen frame is stored
+// bottom-origin, like the scene FBO).
+uniform float uFrozenFlip;
 out vec4 outColor;
+
+vec4 frozen(vec2 uv) {
+  return texture(uFrozen, uFrozenFlip > 0.5 ? vec2(uv.x, 1.0 - uv.y) : uv);
+}
+
+// \`uv\` as top-origin screen coordinates ((0,0) = top-left), whichever way
+// this pass's input runs: for pointer and distance maths.
+vec2 topUv(vec2 uv) {
+  return uFrozenFlip > 0.5 ? uv : vec2(uv.x, 1.0 - uv.y);
+}
 
 ${source}
 
@@ -525,12 +567,12 @@ void main() {
     });
   }
 
-  render(frame: EnginePostFrame, effects: InternalEffect[]) {
+  render(frame: EnginePostFrame, effects: InternalEffect[], frozen: FrozenRequest) {
     const gl = frame.gl;
     const input = frame.inputTexture;
-    if (!gl || input.backend !== "webgl2") return;
+    if (!gl || input.backend !== "webgl2") return false;
     const inputTexture = input.texture;
-    if (!inputTexture) return;
+    if (!inputTexture) return false;
 
     const width = Math.max(1, frame.canvas.width);
     const height = Math.max(1, frame.canvas.height);
@@ -549,14 +591,42 @@ void main() {
       this.compileState = "idle";
       this.clearAllLocations();
     }
+    // While the chain compiles, present the raw scene (never a blank canvas).
+    const presentWhileCompiling = () => {
+      if (!this.quadVao) {
+        const { vao, buffer } = createFullscreenTriangle(gl);
+        this.quadVao = vao;
+        this.quadBuffer = buffer;
+      }
+      try {
+        this.syncBlit ??= createProgram(gl, PASS_VERTEX_SOURCE, COPY_FRAGMENT_SOURCE);
+        this.drawPass(gl, this.syncBlit, inputTexture, null, width, height);
+      } catch (error) {
+        this.warnOnce("sync-blit", `[post] Could not present the scene while compiling: ${error}`);
+      }
+      return false;
+    };
     if (this.compileState === "idle") {
       this.beginCompile(gl, effects);
-      return;
+      return presentWhileCompiling();
     }
     if (this.compileState === "compiling") {
-      if (!this.pollCompile(gl, effects)) return;
+      if (!this.pollCompile(gl, effects)) return presentWhileCompiling();
       // pollCompile transitioned to 'ready'; fall through to render.
     }
+
+    // Freeze: copy this frame's scene (orientation kept) into the frozen
+    // target before any effect runs.
+    let captured = false;
+    if (frozen.capture && this.programs?.blitUpright) {
+      if (!this.frozenTarget || this.frozenTarget.width !== width || this.frozenTarget.height !== height) {
+        this.frozenTarget?.destroy();
+        this.frozenTarget = createTarget(gl, width, height);
+      }
+      this.drawPass(gl, this.programs.blitUpright, inputTexture, this.frozenTarget.framebuffer, width, height);
+      captured = true;
+    }
+    const frozenTexture = (frozen.active || captured) && this.frozenTarget ? this.frozenTarget.texture : inputTexture;
 
     const renderable = this.getRenderableEffects(effects);
     const presentRawScene = () => {
@@ -583,7 +653,7 @@ void main() {
     // copy — never leave the canvas black.
     if (passes.length === 0) {
       presentRawScene();
-      return;
+      return captured;
     }
 
     // Single pass: bottom-origin scene straight onto the bottom-origin canvas
@@ -602,8 +672,10 @@ void main() {
         only.passIndex,
         only.uniValues,
         only.effect,
+        frozenTexture,
+        false,
       );
-      return;
+      return captured;
     }
 
     // ≥2 passes: the first pass mirrors the scene FBO into top-origin post
@@ -618,7 +690,7 @@ void main() {
       // A mirror variant failed to compile (the effect is now disabled) —
       // degrade to the raw scene this frame; the next frame re-filters.
       presentRawScene();
-      return;
+      return captured;
     }
 
     this.ensureTargets(gl, width, height, passes.length === 2 ? 1 : 2);
@@ -641,12 +713,16 @@ void main() {
         entry.passIndex,
         entry.uniValues,
         entry.effect,
+        frozenTexture,
+        // Only the first pass reads the bottom-origin scene FBO.
+        !isFirst,
       );
       if (target) {
         sourceTexture = target.texture;
         writeIndex += 1;
       }
     }
+    return captured;
   }
 }
 

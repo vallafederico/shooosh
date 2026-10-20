@@ -45,9 +45,17 @@ export type InternalEffect = Omit<PostEffect, "kind" | "params"> & {
   uniWatch: UniWatchController;
 };
 
+/**
+ * The frozen frame (`PostProcessor.freeze`): `capture` asks the backend to
+ * copy this frame's scene into the persistent `uFrozen` texture; `active`
+ * says one is held (otherwise `uFrozen` samples the live scene).
+ */
+export type FrozenRequest = { capture: boolean; active: boolean };
+
 /** One backend's post chain. Loaded on demand by the PostProcessor facade. */
 export type PostBackend = {
-  render: (frame: EnginePostFrame, effects: InternalEffect[]) => void;
+  /** Returns true when it captured the frozen frame this call. */
+  render: (frame: EnginePostFrame, effects: InternalEffect[], frozen: FrozenRequest) => boolean;
   /** Drop cached programs for an effect whose shader changed or was removed. */
   invalidate: (id: string) => void;
   destroy: () => void;

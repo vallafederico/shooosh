@@ -16,6 +16,14 @@ Versions follow [SemVer](https://semver.org/).
 - `createPostProcessor({ engine })`: post-process an engine created directly,
   like a DOM layer's `layer.engine` (full-screen effects over GPU-drawn
   pages).
+- `post.freeze()` / `post.release()`: hold a frame's scene as `frozen(uv)` in
+  every effect (both backends), for transitions that mix the outgoing frame
+  with the live one. `topUv(uv)` gives top-origin screen coordinates in any
+  pass (WebGL2 passes run either way up).
+- The post chain subscribes once its backend is loaded, presents the raw
+  scene while WebGL2 shaders compile, and compiles disabled effects ahead
+  (WebGPU): adding post never blanks the canvas, enabling an effect never
+  waits on a compile.
 
 ### Fixed
 

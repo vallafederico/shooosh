@@ -14,7 +14,13 @@ declare const __SHOOOSH_GL__: boolean;
  * Custom post is a **different contract** from `fsMain`:
  *   WebGL2  vec4 applyEffect(vec4 color, vec2 uv, vec2 resolution, vec4 uni[4])
  *   WebGPU  fn applyEffect(color: vec4f, uv: vec2f, resolution: vec2f, uni: Uni) -> vec4f
- * Injected: the scene texture (uTexture), resolution, time, delta, pass index, uni.
+ * Injected: the scene texture (uTexture), resolution, time, delta, pass index,
+ * uni, `frozen(uv)`: the frame held by `freeze()` (the live scene when none
+ * is), screen-aligned like `color`, and `topUv(uv)`: top-origin screen
+ * coordinates on both backends (GL passes run either way up).
+ *
+ * Freeze a frame for transitions: `await post.freeze()` holds the next
+ * frame's scene; effects mix it with the live one; `post.release()` drops it.
  *
  * No named package presets (bloom/bw/noise). Copy shaders from
  * examples/post-shaders.ts. `effects.custom` + createScene({ post }) is thin
@@ -30,6 +36,7 @@ import {
   createInternalEffect,
   type InternalEffect,
   type PostBackend,
+  type FrozenRequest,
   type PostEffect,
   type PostEffectKind,
 } from "./types";
@@ -69,6 +76,9 @@ export class PostProcessor {
   private failedBackends = new Set<RendererKind>();
   private destroyed = false;
   private engine: WebGLEngine | null;
+  private frozen: FrozenRequest = { capture: false, active: false };
+  private frozenWaiters: Array<() => void> = [];
+  private readyCallbacks: Array<() => void> = [];
 
   constructor(options: PostProcessorOptions = {}) {
     this.options = options;
@@ -79,7 +89,15 @@ export class PostProcessor {
         "PostProcessor requires an initialized engine. Create a Scene (or call initEngine) before adding post-processing.",
       );
     }
-    this.unsubscribe = engine.onPostRender((frame) => this.onPostRender(frame));
+    // Subscribe once the backend chunk is in: a post subscriber routes the
+    // scene through an offscreen target, so subscribing before the chain can
+    // present would leave the canvas blank for those frames.
+    const subscribe = () => {
+      if (this.destroyed || this.unsubscribe) return;
+      this.unsubscribe = engine.onPostRender((frame) => this.onPostRender(frame));
+      engine.requestFrame();
+    };
+    if (this.ensureBackend(engine.backend, subscribe)) subscribe();
   }
 
   addEffect(options: Partial<Omit<PostEffect, "id">> & { id?: string } = {}) {
@@ -142,6 +160,24 @@ export class PostProcessor {
     this.engine?.requestFrame();
   }
 
+  /**
+   * Hold the next frame's scene as `frozen(uv)` for every effect (a page
+   * transition freezes the outgoing page, then mixes it with the live one).
+   * Resolves once captured.
+   */
+  freeze(): Promise<void> {
+    this.frozen.capture = true;
+    this.engine?.requestFrame();
+    return new Promise((resolve) => this.frozenWaiters.push(resolve));
+  }
+
+  /** Drop the frozen frame: `frozen(uv)` samples the live scene again. */
+  release() {
+    this.frozen = { capture: false, active: false };
+    for (const resolve of this.frozenWaiters.splice(0)) resolve();
+    this.engine?.requestFrame();
+  }
+
   setEffectUni(id: string, next: Partial<UniValues>) {
     const effect = this.effects.find((entry) => entry.id === id);
     if (!effect) return;
@@ -162,6 +198,7 @@ export class PostProcessor {
 
   destroy() {
     this.destroyed = true;
+    for (const resolve of this.frozenWaiters.splice(0)) resolve();
     this.unsubscribe?.();
     this.unsubscribe = null;
     this.effects = [];
@@ -174,8 +211,9 @@ export class PostProcessor {
    * Loads the chain for the active backend. Returns null while the chunk is in
    * flight; the resolved import requests another frame.
    */
-  private ensureBackend(kind: RendererKind): PostBackend | null {
+  private ensureBackend(kind: RendererKind, onReady?: () => void): PostBackend | null {
     if (this.backend && this.backendKind === kind) return this.backend;
+    if (onReady) this.readyCallbacks.push(onReady);
     if (this.loadingBackend === kind || this.failedBackends.has(kind)) return null;
 
     if (this.backend) {
@@ -199,6 +237,7 @@ export class PostProcessor {
         }
         this.backend = backend;
         this.backendKind = kind;
+        for (const ready of this.readyCallbacks.splice(0)) ready();
         this.engine?.requestFrame();
       })
       .catch((error) => {
@@ -213,7 +252,11 @@ export class PostProcessor {
     this.options.onFrame?.(this, frame);
     const backend = this.ensureBackend(frame.backend);
     if (!backend) return;
-    backend.render(frame, this.effects);
+    const captured = backend.render(frame, this.effects, this.frozen);
+    if (captured && this.frozen.capture) {
+      this.frozen = { capture: false, active: true };
+      for (const resolve of this.frozenWaiters.splice(0)) resolve();
+    }
   }
 }
 
