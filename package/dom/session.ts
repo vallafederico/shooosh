@@ -14,6 +14,7 @@ import { createResourceCache } from "./resources";
 import { PaintLease, type PaintMode } from "./paint";
 import { readStyle, type ImageStyle, type BoxStyle, type TextStyle, type DomKind } from "./style";
 import type { BmfontAtlas } from "./text";
+import { matchFontWeight } from "./font-match";
 import { createDomScan, type DomScan, type DomScanOptions } from "./scan";
 export type { DomScan, DomScanOptions } from "./scan";
 export type { DomKind } from "./style";
@@ -127,10 +128,13 @@ export async function createDomLayer(options: DomLayerOptions): Promise<DomLayer
     e.item = null; e.texture = null; entries.delete(e.el); ro.unobserve(e.el);
     setState(e, "disposed"); invalidate();
   };
+  // CSS font matching (Fonts 4 §5.2): same family and style, then the
+  // weight the browser would pick from the faces we have atlases for.
   const matchFont = (family: string, weight: number, style: "normal" | "italic") => {
     const name = family.toLowerCase();
-    return fonts.find(f => f.family.toLowerCase() === name && f.weight === weight && f.style === style)
-      ?? null;
+    const faces = fonts.filter(f => f.family.toLowerCase() === name && f.style === style);
+    const picked = matchFontWeight(faces.map(f => f.weight), weight);
+    return picked === null ? null : faces.find(f => f.weight === picked) ?? null;
   };
   const loadMsdf = () => {
     if (msdfReady) return msdfReady;

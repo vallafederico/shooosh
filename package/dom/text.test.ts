@@ -33,3 +33,15 @@ test("text-transform maps each code point to the glyph the browser paints", asyn
   expect(styleOf("oblique 10deg")).toBe("italic")
   expect(styleOf("normal")).toBe("normal")
 })
+
+test("font weights match the way CSS picks a face", async () => {
+  const { matchFontWeight } = await import("./font-match")
+  expect(matchFontWeight([400, 600], 700)).toBe(600) // <strong> on a 600 face
+  expect(matchFontWeight([400, 600], 400)).toBe(400)
+  expect(matchFontWeight([300, 600], 400)).toBe(300) // 400: ≤500 above, then lighter
+  expect(matchFontWeight([450, 600], 400)).toBe(450)
+  expect(matchFontWeight([600, 800], 500)).toBe(600)
+  expect(matchFontWeight([400, 800], 600)).toBe(800) // >500: heavier first
+  expect(matchFontWeight([200, 400], 300)).toBe(200) // <400: lighter first
+  expect(matchFontWeight([], 400)).toBeNull()
+})

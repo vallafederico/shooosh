@@ -45,6 +45,8 @@ export function styleOf(value: string): FontStyleName {
   return value === "normal" ? "normal" : "italic"
 }
 
+export { matchFontWeight } from "./font-match"
+
 export type TextTransform = "none" | "uppercase" | "lowercase" | "capitalize"
 
 export function transformOf(value: string): TextTransform | null {
@@ -82,6 +84,12 @@ export function packDomTextGroups(
   match: (family: string, weight: number, style: FontStyleName) => BmfontAtlas | null,
 ) {
   const box = element.getBoundingClientRect()
+  // Browsers snap text baselines to whole device pixels in page space (fluid
+  // layouts make every box fractional); glyphs follow, or they sit up to a
+  // device pixel off the native text. Horizontal positions stay subpixel.
+  const dpr = window.devicePixelRatio || 1
+  const scrollY = window.scrollY
+  const snapBaseline = (y: number) => Math.round((y + scrollY) * dpr) / dpr - scrollY
   const width = Math.max(box.width, 1)
   const height = Math.max(box.height, 1)
   const buckets = new Map<BmfontAtlas, { chars: Map<number, BmfontChar>; instances: number[] }>()
@@ -121,8 +129,10 @@ export function packDomTextGroups(
       if (text.data.trim()) missing++
       continue
     }
-    measure.font = `${style.fontStyle} ${style.fontWeight} ${fontSize}px ${style.fontFamily}`
-    const ascent = measure.measureText("Mg").fontBoundingBoxAscent
+    // Measured at the device size: Blink rounds a font's ascent to whole
+    // device pixels (layout runs zoomed by the device scale factor).
+    measure.font = `${style.fontStyle} ${style.fontWeight} ${fontSize * dpr}px ${style.fontFamily}`
+    const ascent = measure.measureText("Mg").fontBoundingBoxAscent / dpr
     if (!Number.isFinite(ascent)) { missing++; continue }
     const value = text.data
     for (let i = 0; i < value.length;) {
@@ -143,7 +153,7 @@ export function packDomTextGroups(
         missing++
         continue
       }
-      const ink = glyphInkRect(glyph, fontSize, atlas.info.size, atlas.common.base, rect.left, rect.top + ascent)
+      const ink = glyphInkRect(glyph, fontSize, atlas.info.size, atlas.common.base, rect.left, snapBaseline(rect.top + ascent))
       bucket.instances.push(
         (ink.left - box.left) / width,
         (ink.top - box.top) / height,

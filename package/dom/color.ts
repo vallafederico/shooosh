@@ -1,7 +1,20 @@
-/** Parse computed CSS colours for GPU materials. Unsupported syntax stays native. */
+/**
+ * Parse computed CSS colours for GPU materials. Hex, rgb() and color(srgb)
+ * parse directly; other syntax (oklab, oklch, lab, color-mix: Tailwind 4's
+ * opacity modifiers compute to these) resolves through a 1×1 canvas in the
+ * browser, cached per value. Anything else stays native.
+ */
 export function parseCssColor(value: string): [number, number, number, number] | null {
   const raw = value.trim().toLowerCase()
   if (!raw || raw === "transparent") return [0, 0, 0, 0]
+  const srgb = /^color\(\s*srgb\s+([^)]+)\)$/.exec(raw)
+  if (srgb) {
+    const parts = srgb[1]!.replace("/", " ").trim().split(/\s+/).map(p => p.endsWith("%") ? parseFloat(p) / 100 : parseFloat(p))
+    if (parts.length >= 3 && parts.every(Number.isFinite)) {
+      const clamp = (v: number) => Math.min(1, Math.max(0, v))
+      return [clamp(parts[0]!), clamp(parts[1]!), clamp(parts[2]!), parts[3] === undefined ? 1 : clamp(parts[3])]
+    }
+  }
   const hex = /^#([0-9a-f]{3,8})$/.exec(raw)
   if (hex) {
     const h = hex[1]!
@@ -22,7 +35,7 @@ export function parseCssColor(value: string): [number, number, number, number] |
     return null
   }
   const rgb = /^(?:rgb|rgba)\(\s*([^\)]+)\)$/.exec(raw)
-  if (!rgb) return null
+  if (!rgb) return resolveWithCanvas(raw)
   const body = rgb[1]!.replace(/\//g, " ").replace(/,/g, " ").trim().split(/\s+/)
   if (body.length < 3) return null
   const n = (part: string, i: number) => {
@@ -35,4 +48,26 @@ export function parseCssColor(value: string): [number, number, number, number] |
   const a = body[3] !== undefined ? n(body[3]!, 3) : 1
   if (r === null || g === null || b === null || a === null) return null
   return [r, g, b, a]
+}
+
+const resolved = new Map<string, [number, number, number, number] | null>()
+let probe: CanvasRenderingContext2D | null | undefined
+
+/** Let the browser convert any colour it understands to sRGB bytes (unpremultiplied). */
+function resolveWithCanvas(value: string): [number, number, number, number] | null {
+  if (resolved.has(value)) return resolved.get(value)!
+  if (probe === undefined) {
+    probe = typeof document === "undefined" ? null
+      : document.createElement("canvas").getContext("2d", { willReadFrequently: true })
+    if (probe) probe.canvas.width = probe.canvas.height = 1
+  }
+  if (!probe) return null
+  if (!CSS.supports("color", value)) { resolved.set(value, null); return null }
+  probe.clearRect(0, 0, 1, 1)
+  probe.fillStyle = value
+  probe.fillRect(0, 0, 1, 1)
+  const [r, g, b, a] = probe.getImageData(0, 0, 1, 1).data
+  const result: [number, number, number, number] = [r! / 255, g! / 255, b! / 255, a! / 255]
+  resolved.set(value, result)
+  return result
 }

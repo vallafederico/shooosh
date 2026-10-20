@@ -106,8 +106,13 @@ export class ItemManager {
   }
 
   setUni(next: Partial<UniValues>) {
+    // Only a real change wakes the loop: callers (the DOM layer) push the same
+    // values every frame, and an unconditional request never lets it sleep.
+    const values = this.uni.target as Record<string, number | undefined>;
+    const changed = Object.entries(next).some(([key, value]) =>
+      typeof value === "number" && Number.isFinite(value) && values[key] !== value);
     this.uni.set(next);
-    this.integration?.engine.requestFrame();
+    if (changed) this.integration?.engine.requestFrame();
   }
 
   /**
