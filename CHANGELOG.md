@@ -13,6 +13,9 @@ Versions follow [SemVer](https://semver.org/).
 
 - `EngineOptions.antialias` (WebGL2 canvas MSAA, default true). The DOM
   layer turns it off: its glyphs and boxes antialias themselves.
+- `createPostProcessor({ engine })`: post-process an engine created directly,
+  like a DOM layer's `layer.engine` (full-screen effects over GPU-drawn
+  pages).
 
 ### Fixed
 

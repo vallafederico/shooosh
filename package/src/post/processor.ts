@@ -23,7 +23,7 @@ declare const __SHOOOSH_GL__: boolean;
  * Docs: docs/site-patterns.md · skill shooosh-post · examples/grain-bloom.ts
  */
 
-import { getDefaultEngine, type EnginePostFrame } from "../engine/engine";
+import { getDefaultEngine, type EnginePostFrame, type WebGLEngine } from "../engine/engine";
 import type { RendererKind } from "../engine/capabilities";
 import type { UniValues } from "../engine/uni";
 import {
@@ -37,6 +37,12 @@ import {
 export type { PostEffect, PostEffectKind } from "./types";
 
 export type PostProcessorOptions = {
+  /**
+   * The engine to post-process. Defaults to the default engine (a Scene's,
+   * or initEngine's); pass one created directly, like a DOM layer's
+   * `layer.engine`.
+   */
+  engine?: WebGLEngine;
   /** Called at the start of every post frame; the return value is ignored. */
   onFrame?: (post: PostProcessor, frame: EnginePostFrame) => unknown;
 };
@@ -62,10 +68,12 @@ export class PostProcessor {
   private loadingBackend: RendererKind | null = null;
   private failedBackends = new Set<RendererKind>();
   private destroyed = false;
+  private engine: WebGLEngine | null;
 
   constructor(options: PostProcessorOptions = {}) {
     this.options = options;
-    const engine = getDefaultEngine();
+    const engine = options.engine ?? getDefaultEngine();
+    this.engine = engine;
     if (!engine) {
       throw new Error(
         "PostProcessor requires an initialized engine. Create a Scene (or call initEngine) before adding post-processing.",
@@ -131,7 +139,7 @@ export class PostProcessor {
       effect.textureUniforms = next.textureUniforms;
       this.backend?.invalidate(effect.id);
     }
-    getDefaultEngine()?.requestFrame();
+    this.engine?.requestFrame();
   }
 
   setEffectUni(id: string, next: Partial<UniValues>) {
@@ -191,7 +199,7 @@ export class PostProcessor {
         }
         this.backend = backend;
         this.backendKind = kind;
-        getDefaultEngine()?.requestFrame();
+        this.engine?.requestFrame();
       })
       .catch((error) => {
         this.loadingBackend = null;
