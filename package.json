@@ -2,7 +2,7 @@
   "name": "shooosh",
   "author": "vallafederico",
   "version": "0.0.11",
-  "description": "WGSL-first site engine: WebGPU when available, WebGL2 fallback \u2014 scenes, DOM-tracked items, and post-processing.",
+  "description": "WGSL-first site engine: WebGPU when available, WebGL2 fallback — scenes, DOM-tracked items, and post-processing.",
   "type": "module",
   "sideEffects": [
     "./package/global.ts",
@@ -78,8 +78,8 @@
     }
   },
   "bin": {
-    "shooosh-msdf": "./bin/msdf.mjs",
-    "shooosh-shader": "./bin/shader.mjs"
+    "shooosh-msdf": "bin/msdf.mjs",
+    "shooosh-shader": "bin/shader.mjs"
   },
   "repository": {
     "type": "git",
