@@ -7,10 +7,17 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.0.11] — 2026-10-20
+## [0.0.11] — 2026-11-19
 
 ### Added
 
+- WebGPU post: `textureUniforms` are bound. Each name becomes a
+  `texture_2d<f32>` at binding 5, 6, … (sample it with `uSampler`), so an
+  effect can read a simulation, a mask or a second image on WebGPU too, as it
+  already could on WebGL2. A resolver runs every frame and may return
+  `{ view }` (a `createCompute` ping-pong's `readView`), a `loadTexture`
+  handle, or a texture; `null` samples a transparent texel. Filterable
+  formats only (rgba32float needs `float32-filterable`).
 - Overlay stage: render subscribers with `overlay: true` (DOM bindings inside
   `[data-sh-overlay]`) draw into their own target, composited after effects
   marked `beforeOverlay` and before the rest. Persistent chrome stays out of

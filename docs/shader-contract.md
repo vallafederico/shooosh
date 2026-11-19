@@ -124,7 +124,6 @@ See [site-patterns.md](./site-patterns.md) and skill `shooosh-post`.
 
 - Custom vertex shaders (logged, ignored).
 - GLSL on WebGPU: a `#version 300 es` fragment is ignored there (warning + default fragment). Convert it.
-- Post `textureUniforms` on WebGPU (warned, unbound).
 - Dawn, tensors, vgpu `frame.pass` graphs.
 
 ## Translate

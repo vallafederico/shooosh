@@ -34,13 +34,18 @@ export type PostEffect = {
    */
   beforeOverlay?: boolean;
   /**
-   * Extra named samplers (WebGL2 post only today). Return a texture handle
-   * from `loadTexture` (or anything with `{ texture, gl }`); the WebGPU chain
-   * warns and skips binding these.
+   * Extra named textures the effect samples, on both backends. Each resolver
+   * runs every frame, so it can follow a texture that changes (a simulation's
+   * ping-pong). Return a `loadTexture` handle (`{ texture, gl }` on WebGL2,
+   * `{ texture }` on WebGPU), or on WebGPU a view as `{ view }` (e.g.
+   * `createCompute`'s `createPingPong().readView`). `null` = not ready: the
+   * pass samples a transparent texel. WebGL2 declares `uniform sampler2D
+   * <name>;`, WebGPU `texture_2d<f32>` at binding 5+ sampled with `uSampler`
+   * (filterable formats; rgba32float needs float32-filterable).
    */
   textureUniforms?: Record<
     string,
-    () => { texture: unknown; gl?: unknown } | null
+    () => { texture?: unknown; view?: unknown; gl?: unknown } | null
   >;
   uni?: UniValues;
 };

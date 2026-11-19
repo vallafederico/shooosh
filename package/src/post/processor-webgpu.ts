@@ -9,7 +9,10 @@
  * Injected: `uTexture` / `uSampler` (the previous pass), `uUni` (values0..3 plus
  * resolution / time / delta / passIndex) and `frozen(uv)` (the frame held by
  * `freeze()`, else the live scene). Sample with
- * `textureSample(uTexture, uSampler, uv)`. `uv` is top-origin and screen-aligned,
+ * `textureSample(uTexture, uSampler, uv)`. An effect's `textureUniforms` are
+ * declared as `texture_2d<f32>` at bindings 5+ under their names and sampled
+ * with the same `uSampler` (so filterable formats: rgba8, rgba16float, …; an
+ * rgba32float texture needs the device's float32-filterable feature). `uv` is top-origin and screen-aligned,
  * so no flips are needed anywhere in the chain.
  *
  * Ping-pong targets use the canvas format, so one pipeline format covers the
@@ -82,10 +85,50 @@ fn fsEntry(in: VsOut) -> @location(0) vec4f {
 }
 `;
 
-/** Wrap a WGSL `applyEffect` into a full post pass module. */
-export function wrapWgslPostEffect(source: string) {
+/** First binding of an effect's own textures (`textureUniforms`), after the fixed five. */
+export const POST_EXTRA_TEXTURE_BINDING = 5;
+
+/**
+ * Wrap a WGSL `applyEffect` into a full post pass module. `textureNames` are
+ * the effect's `textureUniforms` keys, in order: each becomes a
+ * `texture_2d<f32>` at binding 5, 6, … that the effect samples with `uSampler`.
+ */
+export function wrapWgslPostEffect(source: string, textureNames: readonly string[] = []) {
   const stripped = source.replace(/\r/g, "").replace(/@fragment\s+/g, "");
-  return `${POST_PREAMBLE}${stripped}\n${POST_ENTRY}`;
+  const extras = textureNames
+    .map((name, index) => `@group(0) @binding(${POST_EXTRA_TEXTURE_BINDING + index}) var ${name}: texture_2d<f32>;`)
+    .join("\n");
+  return `${POST_PREAMBLE}${extras ? `${extras}\n` : ""}${stripped}\n${POST_ENTRY}`;
+}
+
+/**
+ * What a `textureUniforms` resolver may return on WebGPU: a texture view
+ * (`{ view }`, e.g. a compute ping-pong's `readView`, read again every frame),
+ * a texture (`{ texture }` with `createView`, e.g. `loadTexture`'s handle), or
+ * a texture object itself. `null` (not ready) and WebGL2 handles resolve to
+ * `null`, and the pass samples a transparent texel instead.
+ */
+export function resolvePostTextureView(
+  handle: unknown,
+  views: WeakMap<object, GpuTextureView>,
+): GpuTextureView | null {
+  if (!handle || typeof handle !== "object") return null;
+  const record = handle as { view?: unknown; texture?: unknown; gl?: unknown; createView?: unknown };
+  if (record.view && typeof record.view === "object") return record.view as GpuTextureView;
+  if (record.gl) return null;
+  const texture =
+    typeof record.createView === "function"
+      ? record
+      : record.texture && typeof (record.texture as { createView?: unknown }).createView === "function"
+        ? (record.texture as object)
+        : null;
+  if (!texture) return null;
+  let view = views.get(texture);
+  if (!view) {
+    view = (texture as { createView: () => GpuTextureView }).createView();
+    views.set(texture, view);
+  }
+  return view;
 }
 
 /** The overlay stage over its input (premultiplied \`over\`). */
@@ -111,13 +154,26 @@ type ResolvedPass = {
   pipeline: GpuRenderPipeline;
   passIndex: number;
   key: string;
+  textureNames: readonly string[];
 };
+
+type PostLayout = { bindGroupLayout: unknown; pipelineLayout: unknown };
+
+/** Bind groups kept before the cache starts over (views that keep changing). */
+const MAX_BIND_GROUPS = 256;
 
 class WebGpuPostBackend implements PostBackend {
   private device: GpuDevice | null = null;
   private format = "";
   private bindGroupLayout: unknown = null;
   private pipelineLayout: unknown = null;
+  /** Layouts for effects with N own textures, keyed by N (0 is the base layout). */
+  private layouts = new Map<number, PostLayout>();
+  private textureViews = new WeakMap<object, GpuTextureView>();
+  private viewIds = new WeakMap<object, number>();
+  private nextViewId = 1;
+  private emptyTexture: GpuTexture | null = null;
+  private emptyView: GpuTextureView | null = null;
   private sampler: GpuSampler | null = null;
   private corePrograms = new Map<string, GpuProgram>();
   private effectPrograms = new Map<string, GpuProgram>();
@@ -172,6 +228,11 @@ class WebGpuPostBackend implements PostBackend {
     this.sampler = null;
     this.bindGroupLayout = null;
     this.pipelineLayout = null;
+    this.layouts.clear();
+    this.textureViews = new WeakMap();
+    this.emptyTexture?.destroy();
+    this.emptyTexture = null;
+    this.emptyView = null;
   }
 
   private warnOnce(key: string, message: string) {
@@ -208,23 +269,89 @@ class WebGpuPostBackend implements PostBackend {
       label: "post-pipeline-layout",
       bindGroupLayouts: [this.bindGroupLayout],
     });
+    this.layouts.set(0, { bindGroupLayout: this.bindGroupLayout, pipelineLayout: this.pipelineLayout });
+    // A transparent texel for textureUniforms that are not ready (or not WebGPU).
+    this.emptyTexture = device.createTexture({
+      label: "post-empty",
+      size: { width: 1, height: 1 },
+      format: "rgba8unorm",
+      usage: GPU_TEXTURE_USAGE.TEXTURE_BINDING,
+    });
+    this.emptyView = this.emptyTexture.createView();
     this.sampler = createLinearClampSampler(device, "post-sampler");
     this.corePrograms.set("copy", this.compile(COPY_EFFECT, "post:copy"));
     this.corePrograms.set("overlay", this.compile(OVERLAY_EFFECT, "post:overlay"));
   }
 
-  private compile(effectSource: string, label: string) {
+  /** The base five bindings plus `extra` sampled textures (filterable float, fragment stage). */
+  private getLayout(extra: number): PostLayout {
+    let layout = this.layouts.get(extra);
+    if (!layout) {
+      const texture = { sampleType: "float", viewDimension: "2d" } as const;
+      const bindGroupLayout = this.device!.createBindGroupLayout({
+        label: `post-bind-layout+${extra}`,
+        entries: [
+          { binding: 0, visibility: GPU_SHADER_STAGE.FRAGMENT, buffer: { type: "uniform" } },
+          { binding: 1, visibility: GPU_SHADER_STAGE.FRAGMENT, sampler: { type: "filtering" } },
+          ...[2, 3, 4].map((binding) => ({ binding, visibility: GPU_SHADER_STAGE.FRAGMENT, texture })),
+          ...Array.from({ length: extra }, (_, index) => ({
+            binding: POST_EXTRA_TEXTURE_BINDING + index,
+            visibility: GPU_SHADER_STAGE.FRAGMENT,
+            texture,
+          })),
+        ],
+      });
+      const pipelineLayout = this.device!.createPipelineLayout({
+        label: `post-pipeline-layout+${extra}`,
+        bindGroupLayouts: [bindGroupLayout],
+      });
+      layout = { bindGroupLayout, pipelineLayout };
+      this.layouts.set(extra, layout);
+    }
+    return layout;
+  }
+
+  private compile(effectSource: string, label: string, textureNames: readonly string[] = []) {
     return compileGpuPipeline(
       this.device!,
-      wrapWgslPostEffect(effectSource),
+      wrapWgslPostEffect(effectSource, textureNames),
       this.format,
       label,
       {
-        layout: this.pipelineLayout,
+        layout: this.getLayout(textureNames.length).pipelineLayout,
         vertexBuffers: null,
         blend: null,
       },
     );
+  }
+
+  private viewId(view: GpuTextureView) {
+    let id = this.viewIds.get(view as object);
+    if (!id) {
+      id = this.nextViewId++;
+      this.viewIds.set(view as object, id);
+    }
+    return id;
+  }
+
+  /** This frame's views for an effect's own textures (a transparent texel for any not ready). */
+  private resolveTextureViews(effect: InternalEffect | null, names: readonly string[]) {
+    return names.map((name) => {
+      let handle: unknown = null;
+      try {
+        handle = effect?.textureUniforms?.[name]?.() ?? null;
+      } catch (error) {
+        this.warnOnce(`texture-resolver:${effect?.id}:${name}`, `[post] Effect "${effect?.id}" texture "${name}" resolver threw: ${error}`);
+      }
+      const view = resolvePostTextureView(handle, this.textureViews);
+      if (!view && handle && (handle as { gl?: unknown }).gl) {
+        this.warnOnce(
+          `texture-webgl:${effect?.id}:${name}`,
+          `[post] Effect "${effect?.id}" texture "${name}" is a WebGL2 handle; on WebGPU it samples transparent. Load it after the WebGPU engine starts.`,
+        );
+      }
+      return view ?? this.emptyView!;
+    });
   }
 
   private ensureTargets(width: number, height: number) {
@@ -266,12 +393,16 @@ class WebGpuPostBackend implements PostBackend {
 
   private resolveEffectPipeline(effect: InternalEffect) {
     if (this.failedEffects.has(effect.id)) return null;
-    let program = this.effectPrograms.get(effect.id);
+    const names = Object.keys(effect.textureUniforms ?? {});
+    // The texture names are part of the module (their declarations), so a
+    // change of names compiles a new program.
+    const programKey = names.length ? `${effect.id}#${names.join(",")}` : effect.id;
+    let program = this.effectPrograms.get(programKey);
     if (!program) {
       const source = this.getEffectSource(effect);
       if (!source) return null;
-      program = this.compile(source, `post:${effect.id}`);
-      this.effectPrograms.set(effect.id, program);
+      program = this.compile(source, `post:${effect.id}`, names);
+      this.effectPrograms.set(programKey, program);
     }
     if (program.status() === "failed") {
       this.failedEffects.add(effect.id);
@@ -310,19 +441,23 @@ class WebGpuPostBackend implements PostBackend {
     frozenView: GpuTextureView,
     overlayKey: string,
     overlayView: GpuTextureView,
+    extraViews: readonly GpuTextureView[] = [],
   ) {
-    const cacheKey = `${key}|${sourceKey}|${frozenKey}|${overlayKey}`;
+    const extraKey = extraViews.map((extra) => this.viewId(extra)).join(",");
+    const cacheKey = `${key}|${sourceKey}|${frozenKey}|${overlayKey}${extraKey ? `|t:${extraKey}` : ""}`;
     let group = this.bindGroups.get(cacheKey);
     if (!group) {
+      if (this.bindGroups.size >= MAX_BIND_GROUPS) this.bindGroups.clear();
       group = this.device!.createBindGroup({
         label: `post-bind-${cacheKey}`,
-        layout: this.bindGroupLayout,
+        layout: this.getLayout(extraViews.length).bindGroupLayout,
         entries: [
           { binding: 0, resource: { buffer } },
           { binding: 1, resource: this.sampler! },
           { binding: 2, resource: view },
           { binding: 3, resource: frozenView },
           { binding: 4, resource: overlayView },
+          ...extraViews.map((resource, index) => ({ binding: POST_EXTRA_TEXTURE_BINDING + index, resource })),
         ],
       });
       this.bindGroups.set(cacheKey, group);
@@ -451,14 +586,9 @@ class WebGpuPostBackend implements PostBackend {
         );
         continue;
       }
-      if (effect.textureUniforms && Object.keys(effect.textureUniforms).length > 0) {
-        this.warnOnce(
-          `texture-uniforms:${effect.id}`,
-          `[post] Effect "${effect.id}" declares textureUniforms, which the WebGPU post chain does not bind yet. Sample the extra texture from a createItem / createScreen fragment instead.`,
-        );
-      }
       const pipeline = this.resolveEffectPipeline(effect);
       if (!pipeline) continue;
+      const textureNames = Object.keys(effect.textureUniforms ?? {});
       const passCount = Math.max(1, Math.floor(effect.passes ?? 1));
       for (let index = 0; index < passCount; index++) {
         (effect.beforeOverlay ? before : after).push({
@@ -466,6 +596,7 @@ class WebGpuPostBackend implements PostBackend {
           pipeline,
           passIndex: index,
           key: `${effect.id}:${index}`,
+          textureNames,
         });
       }
     }
@@ -473,7 +604,7 @@ class WebGpuPostBackend implements PostBackend {
     const passes: ResolvedPass[] = [
       ...before,
       ...(overlayView && overlayPipeline
-        ? [{ effect: null, pipeline: overlayPipeline, passIndex: 0, key: "overlay:0" }]
+        ? [{ effect: null, pipeline: overlayPipeline, passIndex: 0, key: "overlay:0", textureNames: [] }]
         : []),
       ...after,
     ];
@@ -483,6 +614,7 @@ class WebGpuPostBackend implements PostBackend {
         pipeline: copyPipeline,
         passIndex: 0,
         key: "copy:0",
+        textureNames: [],
       });
     }
 
@@ -500,7 +632,8 @@ class WebGpuPostBackend implements PostBackend {
       const values = this.fragmentUniforms(entry.effect);
       const buffer = this.getUniformBuffer(entry.key);
       this.writeUniforms(buffer, values, width, height, frame, entry.passIndex);
-      const bindGroup = this.getBindGroup(entry.key, sourceKey, buffer, sourceView, frozenKey, frozenView, overlayKey, overlayBound);
+      const extraViews = this.resolveTextureViews(entry.effect, entry.textureNames);
+      const bindGroup = this.getBindGroup(entry.key, sourceKey, buffer, sourceView, frozenKey, frozenView, overlayKey, overlayBound, extraViews);
 
       const pass = gpu.encoder.beginRenderPass({
         label: `post-${entry.key}`,

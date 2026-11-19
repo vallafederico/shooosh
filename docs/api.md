@@ -127,7 +127,7 @@ Prefer `createPostProcessor().addFragmentEffect` with **author-owned** GLSL + WG
 The whole public API runs on both backends. Where they differ:
 
 - `#version 300 es` fragments are a WebGL2 escape hatch. On WebGPU they are ignored with a warning and the default WGSL fragment is used, so author WGSL (or convert with `convertGlslFragmentToWgsl`).
-- Post effects need `fragmentShaderWgsl` to run on WebGPU; a GLSL-only `applyEffect` is skipped with a warning. `textureUniforms` are not bound by the WebGPU post chain yet — sample extra textures from a `createItem` / `createScreen` fragment instead.
+- Post effects need `fragmentShaderWgsl` to run on WebGPU; a GLSL-only `applyEffect` is skipped with a warning. `textureUniforms` bind on both backends: WGSL gets each as `texture_2d<f32>` (binding 5+, sample with `uSampler`), GLSL as `uniform sampler2D`. On WebGPU a resolver may return `{ view }` (e.g. a `createCompute` ping-pong's `readView`, read every frame) or a `loadTexture` handle; use a filterable format (rgba16float, not rgba32float).
 - `createParticles` draws `gl.POINTS` on WebGL2 and instanced quads on WebGPU (no `gl_PointSize` there); the disc falloff matches.
 - `createObject` depth-tests against the engine depth buffer on WebGPU and does not back-face cull; `shaders.fragmentGlsl` falls back to the default material there.
 - `loadTexture` picks the backend from the running engine, so load textures **after** `createScene()` / `acquireLayer()` resolves. A WebGL2 handle passed to a WebGPU draw is ignored with a warning.

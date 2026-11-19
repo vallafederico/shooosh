@@ -20,7 +20,7 @@ Same public API on WebGPU for post, textures, objects, particles, MSDF glyphs, a
 
 ## Known follow-ups (not blockers)
 
-- WebGPU post `textureUniforms` still unbound (warn; sample via item/screen instead)
+- ~~WebGPU post `textureUniforms` still unbound~~ — bound since the next release (bindings 5+, `{ view }` or a texture handle)
 - Browser smoke on harness `?backend=webgpu` recommended (unit tests are headless)
 
 ## Verify
