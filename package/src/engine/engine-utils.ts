@@ -119,16 +119,28 @@ export function mergeClearColor(
   };
 }
 
+export type RenderSubscribeOptions = {
+  layer?: number;
+  overlay?: boolean;
+  phase?: "opaque" | "transparent";
+  transmission?: boolean;
+  getSortDepth?: () => number;
+};
+
 export type SubscriberRegistry<RenderCb, PostCb> = {
-  subscribeRender: (callback: RenderCb, options?: { layer?: number; overlay?: boolean }) => () => void;
+  subscribeRender: (callback: RenderCb, options?: RenderSubscribeOptions) => () => void;
   /** `active` (default always) lets a subscriber sit a frame out: with none active the frame goes straight to the canvas. */
   subscribePostRender: (callback: PostCb, options?: { active?: () => boolean }) => () => void;
   /**
-   * Sorted by layer then insertion order; cache rebuilt lazily. `"scene"` /
-   * `"overlay"` pick one stage; with no stage, overlay subscribers come last
-   * (on top), for frames without a separate overlay target.
+   * Opaque subscribers sorted by layer then insertion order; cache rebuilt
+   * lazily. `"scene"` / `"overlay"` pick one stage; with no stage, overlay
+   * subscribers come last (on top), for frames without a separate overlay target.
    */
   getSortedRenderSubscribers: (stage?: "scene" | "overlay") => Array<{ callback: RenderCb }>;
+  /** Transparent subscribers sorted back-to-front (smaller depth first). */
+  getSortedTransparentSubscribers: () => Array<{ callback: RenderCb }>;
+  hasTransparentSubscribers: () => boolean;
+  hasTransmissionSubscribers: () => boolean;
   hasOverlaySubscribers: () => boolean;
   hasPostSubscribers: () => boolean;
   forEachPost: (fn: (callback: PostCb) => void) => void;
@@ -142,24 +154,54 @@ export type SubscriberRegistry<RenderCb, PostCb> = {
 export function createSubscriberRegistry<RenderCb, PostCb>(
   onSubscribe: () => void,
 ): SubscriberRegistry<RenderCb, PostCb> {
-  type Entry = { id: number; layer: number; order: number; overlay: boolean; callback: RenderCb };
+  type Entry = {
+    id: number;
+    layer: number;
+    order: number;
+    overlay: boolean;
+    phase: "opaque" | "transparent";
+    transmission: boolean;
+    getSortDepth?: () => number;
+    callback: RenderCb;
+  };
 
   let nextId = 1;
   let nextOrder = 0;
   const renderSubscribers = new Map<number, Entry>();
   const postRenderSubscribers = new Map<PostCb, (() => boolean) | undefined>();
-  let sortedCache: Entry[] | null = null;
+  let sortedOpaqueCache: Entry[] | null = null;
+  let transparentCount = 0;
+  let transmissionCount = 0;
 
   return {
     subscribeRender: (callback, options = {}) => {
       const id = nextId++;
       const layer = Number.isFinite(options.layer) ? (options.layer as number) : 0;
-      renderSubscribers.set(id, { id, layer, order: nextOrder++, overlay: Boolean(options.overlay), callback });
-      sortedCache = null;
+      const transmission = Boolean(options.transmission);
+      const phase: "opaque" | "transparent" =
+        options.phase === "transparent" || transmission ? "transparent" : "opaque";
+      const entry: Entry = {
+        id,
+        layer,
+        order: nextOrder++,
+        overlay: Boolean(options.overlay),
+        phase,
+        transmission,
+        getSortDepth: options.getSortDepth,
+        callback,
+      };
+      renderSubscribers.set(id, entry);
+      if (phase === "transparent") transparentCount += 1;
+      if (transmission) transmissionCount += 1;
+      sortedOpaqueCache = null;
       onSubscribe();
       return () => {
+        const removed = renderSubscribers.get(id);
+        if (!removed) return;
         renderSubscribers.delete(id);
-        sortedCache = null;
+        if (removed.phase === "transparent") transparentCount -= 1;
+        if (removed.transmission) transmissionCount -= 1;
+        sortedOpaqueCache = null;
       };
     },
     subscribePostRender: (callback, options = {}) => {
@@ -170,17 +212,36 @@ export function createSubscriberRegistry<RenderCb, PostCb>(
       };
     },
     getSortedRenderSubscribers: (stage) => {
-      if (!sortedCache) {
-        sortedCache = Array.from(renderSubscribers.values()).sort((a, b) => {
-          if (a.overlay !== b.overlay) return a.overlay ? 1 : -1;
-          if (a.layer !== b.layer) return a.layer - b.layer;
-          return a.order - b.order;
-        });
+      if (!sortedOpaqueCache) {
+        sortedOpaqueCache = Array.from(renderSubscribers.values())
+          .filter((entry) => entry.phase === "opaque")
+          .sort((a, b) => {
+            if (a.overlay !== b.overlay) return a.overlay ? 1 : -1;
+            if (a.layer !== b.layer) return a.layer - b.layer;
+            return a.order - b.order;
+          });
       }
-      if (!stage) return sortedCache;
+      if (!stage) return sortedOpaqueCache;
       const overlay = stage === "overlay";
-      return sortedCache.filter((entry) => entry.overlay === overlay);
+      return sortedOpaqueCache.filter((entry) => entry.overlay === overlay);
     },
+    getSortedTransparentSubscribers: () => {
+      if (transparentCount === 0) return [];
+      const list: Array<{ entry: Entry; depth: number }> = [];
+      for (const entry of renderSubscribers.values()) {
+        if (entry.phase !== "transparent") continue;
+        const raw = entry.getSortDepth?.();
+        list.push({ entry, depth: Number.isFinite(raw) ? (raw as number) : 0 });
+      }
+      list.sort((a, b) => {
+        if (a.depth !== b.depth) return a.depth - b.depth;
+        if (a.entry.layer !== b.entry.layer) return a.entry.layer - b.entry.layer;
+        return a.entry.order - b.entry.order;
+      });
+      return list.map((item) => item.entry);
+    },
+    hasTransparentSubscribers: () => transparentCount > 0,
+    hasTransmissionSubscribers: () => transmissionCount > 0,
     hasOverlaySubscribers: () => {
       for (const entry of renderSubscribers.values()) if (entry.overlay) return true;
       return false;
@@ -193,7 +254,9 @@ export function createSubscriberRegistry<RenderCb, PostCb>(
     clear: () => {
       renderSubscribers.clear();
       postRenderSubscribers.clear();
-      sortedCache = null;
+      sortedOpaqueCache = null;
+      transparentCount = 0;
+      transmissionCount = 0;
     },
   };
 }

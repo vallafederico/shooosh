@@ -29,6 +29,10 @@ export { run as runTexturedItem, fragment as texturedItemFragment } from "./text
 export { run as runDomIntegration, fragment as domIntegrationFragment } from "./dom-integration"
 export { run as runDomPage, fragment as domPageFragment } from "./dom-page"
 export { run as runObjectSpin, fragment as objectSpinFragment } from "./object-spin"
+export {
+  run as runTransmissiveObject,
+  fragment as transmissiveObjectFragment,
+} from "./transmissive-object"
 export { run as runObjectEnv, fragment as objectEnvFragment } from "./object-env"
 export { run as runObjectPbr, fragment as objectPbrFragment } from "./object-pbr"
 export { run as runCarPbr } from "./car-pbr"

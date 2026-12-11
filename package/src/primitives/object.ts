@@ -11,6 +11,7 @@ declare const __SHOOOSH_GL__: boolean;
  */
 
 import { getDefaultEngine, type EngineFrame } from "../engine/engine";
+import { getGlSceneColor } from "../engine/gl-scene-color";
 import {
   ensureWatchableUni,
   type UniWatchController,
@@ -46,6 +47,9 @@ export type ObjectShaders = {
   /** Use a raw GLSL fragment shader (WebGL2). */
   fragmentGlsl?: string;
 };
+
+/** Face culling mode for `createObject`. Defaults to `"none"`. */
+export type ObjectCullMode = "back" | "front" | "none";
 
 /**
  * Env/mask maps: pass `loadTexture(...).texture` (TextureHandle) or the full
@@ -116,6 +120,22 @@ export type ObjectOptions = {
   envMap?: ObjectEnvMapHandle | null;
   /** Optional mask map used by fragment shaders that sample uMaskMap. */
   maskMap?: ObjectMaskMapHandle | null;
+  /**
+   * Enable premultiplied alpha blending, turn off depth writes (keeps depth
+   * testing), and draw after all opaque objects sorted back-to-front.
+   * Defaults to `true` when `transmission: true`, otherwise `false`.
+   */
+  transparent?: boolean;
+  /** Override depth writes explicitly. Defaults to `!transparent`. */
+  depthWrite?: boolean;
+  /** Face culling mode (`"back" | "front" | "none"`). Defaults to `"none"`. */
+  cull?: ObjectCullMode;
+  /**
+   * Copy the opaque colour target once per frame into a mipmapped texture
+   * before transparent objects draw and bind it as `uSceneColor` so shaders can
+   * refract and frost the scene behind this object.
+   */
+  transmission?: boolean;
 };
 
 export class ObjectManager {
@@ -144,8 +164,23 @@ export class ObjectManager {
     this.transform.positionX = options.positionX ?? 0;
     this.transform.positionY = options.positionY ?? 0;
     this.transform.positionZ = options.positionZ ?? 0;
+    const isTransmission = Boolean(options.transmission);
+    const isTransparent = options.transparent ?? isTransmission;
+    const phase = isTransparent || isTransmission ? "transparent" : "opaque";
     this.lifecycle = createPrimitiveLifecycle<ObjectRenderer>({
       layer: options.layer ?? 20,
+      phase,
+      transmission: isTransmission,
+      getSortDepth:
+        phase === "transparent"
+          ? () => {
+              const camEnabled = this.options.camera?.enabled ?? true;
+              const distance = this.options.camera?.distance ?? 2.6;
+              return camEnabled
+                ? this.transform.positionZ - distance
+                : this.transform.positionZ;
+            }
+          : undefined,
       createRenderer: (frame) => {
         if ((typeof __SHOOOSH_GPU__ === "undefined" || __SHOOOSH_GPU__) && frame.backend === "webgpu") {
           const createGpuRenderer = ensureGpuObjectFactory();
@@ -238,12 +273,18 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUv;
 uniform mat4 uMvp;
 uniform mat4 uModel;
+uniform vec4 uCameraPos;
 out vec3 vNormal;
 out vec2 vUv;
+out vec3 vWorldPos;
+out vec3 vViewDir;
 void main() {
+  vec4 worldPos = uModel * vec4(aPosition, 1.0);
   gl_Position = uMvp * vec4(aPosition, 1.0);
   vNormal = normalize((uModel * vec4(aNormal, 0.0)).xyz);
   vUv = aUv;
+  vWorldPos = worldPos.xyz;
+  vViewDir = uCameraPos.w > 0.5 ? normalize(uCameraPos.xyz - worldPos.xyz) : vec3(0.0, 0.0, 1.0);
 }`;
 }
 
@@ -336,6 +377,11 @@ function createObjectRenderer(
     ? (options.placement ?? { centerX: 0, centerY: 0, scale: 1 })
     : undefined;
 
+  const isTransmission = Boolean(options.transmission);
+  const isTransparent = options.transparent ?? isTransmission;
+  const depthWrite = options.depthWrite ?? !isTransparent;
+  const cull: ObjectCullMode = options.cull ?? "none";
+
   const geometry = createObjectGeometry(options.shape ?? "cube");
 
   const shader = getShaderSource(options);
@@ -379,14 +425,19 @@ function createObjectRenderer(
 
   let uMvpLoc: WebGLUniformLocation | null = null;
   let uModelLoc: WebGLUniformLocation | null = null;
+  let uCameraPosLoc: WebGLUniformLocation | null = null;
+  let uViewportLoc: WebGLUniformLocation | null = null;
   let uEnvMapLoc: WebGLUniformLocation | null = null;
   let uMaskMapLoc: WebGLUniformLocation | null = null;
+  let uSceneColorLoc: WebGLUniformLocation | null = null;
   let uHasUvLoc: WebGLUniformLocation | null = null;
   let uUniLoc: WebGLUniformLocation | null = null;
-  // Mirror the WebGPU path: only shaders that name uEnvMap / uMaskMap get a
-  // texture, and the 1×1 fallbacks exist only when no real map resolved.
-  const usesEnvMap = /\buEnvMap\b/.test(shader.fragment);
-  const usesMaskMap = /\buMaskMap\b/.test(shader.fragment);
+  // Mirror the WebGPU path: only shaders that name uEnvMap / uMaskMap /
+  // uSceneColor get a texture, and 1×1 fallbacks exist only when needed.
+  const strippedFragment = shader.fragment.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "");
+  const usesEnvMap = /\buEnvMap\b/.test(strippedFragment);
+  const usesMaskMap = /\buMaskMap\b/.test(strippedFragment);
+  const usesSceneColor = /\buSceneColor\b/.test(strippedFragment);
   let fallbackWhiteTexture: WebGLTexture | null = null;
   let fallbackBlackTexture: WebGLTexture | null = null;
   let envMapTexture: WebGLTexture | null = null;
@@ -405,6 +456,9 @@ function createObjectRenderer(
       maskMapTexture = fallbackBlackTexture;
     }
   }
+  if (usesSceneColor && !fallbackBlackTexture) {
+    fallbackBlackTexture = getSolidTexture(gl, [0, 0, 0, 255]);
+  }
   const matrixScratch = createObjectMatrixScratch();
   let uniValues = uni.toFloat32(16);
   const unsubscribeUni = uni.subscribe(() => {
@@ -418,8 +472,11 @@ function createObjectRenderer(
         if (!program) return false; // shader still compiling — skip this frame
         uMvpLoc = gl.getUniformLocation(program, "uMvp");
         uModelLoc = gl.getUniformLocation(program, "uModel");
+        uCameraPosLoc = gl.getUniformLocation(program, "uCameraPos");
+        uViewportLoc = gl.getUniformLocation(program, "uViewport");
         uEnvMapLoc = gl.getUniformLocation(program, "uEnvMap");
         uMaskMapLoc = gl.getUniformLocation(program, "uMaskMap");
+        uSceneColorLoc = gl.getUniformLocation(program, "uSceneColor");
         uHasUvLoc = gl.getUniformLocation(program, "uHasUv");
         uUniLoc = gl.getUniformLocation(program, "uUni");
       }
@@ -444,14 +501,40 @@ function createObjectRenderer(
       }
 
       gl.enable(gl.DEPTH_TEST);
-      gl.depthMask(true);
-      // Match WebGPU objects (cullMode: "none") — shared geometry winding
-      // disagrees with GL's default CCW cull and punched holes in undersides.
-      gl.disable(gl.CULL_FACE);
+      gl.depthMask(depthWrite);
+      if (cull === "none") {
+        gl.disable(gl.CULL_FACE);
+      } else {
+        gl.enable(gl.CULL_FACE);
+        gl.cullFace(cull === "front" ? gl.FRONT : gl.BACK);
+      }
+      if (isTransparent) {
+        gl.enable(gl.BLEND);
+        gl.blendFuncSeparate(
+          gl.ONE,
+          gl.ONE_MINUS_SRC_ALPHA,
+          gl.ONE,
+          gl.ONE_MINUS_SRC_ALPHA,
+        );
+      } else {
+        gl.disable(gl.BLEND);
+      }
+
       gl.useProgram(program!);
       if (uMvpLoc) gl.uniformMatrix4fv(uMvpLoc, false, mvp);
       if (uModelLoc) gl.uniformMatrix4fv(uModelLoc, false, model);
+      if (uCameraPosLoc) {
+        const camEnabled = options.camera?.enabled ?? true;
+        const distance = options.camera?.distance ?? 2.6;
+        gl.uniform4f(uCameraPosLoc, 0, 0, camEnabled ? distance : 0, camEnabled ? 1 : 0);
+      }
+      if (uViewportLoc) {
+        const vw = Math.max(1, nextFrame.canvas.width);
+        const vh = Math.max(1, nextFrame.canvas.height);
+        gl.uniform4f(uViewportLoc, vw, vh, 1 / vw, 1 / vh);
+      }
       if (uUniLoc) gl.uniform4fv(uUniLoc, uniValues);
+      let boundSceneTex = false;
       if (uEnvMapLoc && envMapTexture) {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, envMapTexture);
@@ -462,12 +545,38 @@ function createObjectRenderer(
         gl.bindTexture(gl.TEXTURE_2D, maskMapTexture);
         gl.uniform1i(uMaskMapLoc, 1);
       }
+      if (uSceneColorLoc) {
+        const sceneTex = getGlSceneColor() ?? fallbackBlackTexture;
+        if (sceneTex) {
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+          gl.uniform1i(uSceneColorLoc, 2);
+          boundSceneTex = true;
+        }
+      }
       if (uHasUvLoc) {
         gl.uniform1f(uHasUvLoc, geometry.vertexStride >= 8 ? 1 : 0);
       }
       gl.bindVertexArray(vao);
       gl.drawElements(gl.TRIANGLES, geometry.indices.length, indexType, 0);
       gl.bindVertexArray(null);
+
+      // Restore GL state so subsequent draws and next-frame clears stay isolated.
+      if (boundSceneTex) {
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+      if (uMaskMapLoc && maskMapTexture) {
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+      if (uEnvMapLoc && envMapTexture) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+      if (isTransparent) gl.disable(gl.BLEND);
+      if (!depthWrite) gl.depthMask(true);
+      if (cull !== "none") gl.disable(gl.CULL_FACE);
       return true;
     },
     destroy() {

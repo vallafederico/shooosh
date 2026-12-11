@@ -7,7 +7,7 @@
  */
 
 import type { WebGLEngine } from "./engine";
-import type { GpuCommandEncoder, GpuDevice } from "./gpu-api";
+import type { GpuCommandEncoder, GpuDevice, GpuTexture } from "./gpu-api";
 
 export type GpuPreRenderContext = {
   device: GpuDevice;
@@ -23,11 +23,29 @@ export type GpuEngineInternals = {
   onPreRender: (callback: (ctx: GpuPreRenderContext) => void) => () => void;
 };
 
+export type WebGpuMipChainFactory = (
+  device: GpuDevice,
+  texture: GpuTexture,
+  format: string,
+  mipLevelCount: number,
+  label?: string,
+) => { encode: (encoder: GpuCommandEncoder) => void } | null;
+
 const GPU_INTERNALS = Symbol.for("shooosh.gpuInternals");
 
 type EngineWithInternals = WebGLEngine & {
   [GPU_INTERNALS]?: GpuEngineInternals;
 };
+
+let mipChainFactory: WebGpuMipChainFactory | null = null;
+
+export function registerWebGpuMipChain(factory: WebGpuMipChainFactory) {
+  mipChainFactory = factory;
+}
+
+export function getWebGpuMipChain(): WebGpuMipChainFactory | null {
+  return mipChainFactory;
+}
 
 export function registerGpuInternals(
   engine: WebGLEngine,

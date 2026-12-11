@@ -140,8 +140,8 @@ export type GpuCommandEncoder = {
   beginRenderPass: (descriptor: unknown) => GpuRenderPass;
   beginComputePass: (descriptor?: { label?: string }) => GpuComputePass;
   copyTextureToTexture?: (
-    source: { texture: GpuTexture },
-    destination: { texture: GpuTexture },
+    source: { texture: GpuTexture; mipLevel?: number },
+    destination: { texture: GpuTexture; mipLevel?: number },
     size: { width: number; height: number },
   ) => void;
   finish: () => unknown;
@@ -233,6 +233,10 @@ export type GpuFrameHandles = {
   format: string;
   encoder: GpuCommandEncoder;
   pass: GpuRenderPass;
+  /** Opaque scene colour texture view when transmission capture ran this frame. */
+  sceneColorView?: GpuTextureView | null;
+  /** Monotonic ID of the current scene colour texture (changes on resize). */
+  sceneColorId?: number;
 };
 
 export function getNavigatorGpu(): Gpu | undefined {

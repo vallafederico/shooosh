@@ -41,6 +41,7 @@ import { sdfIcons } from "./sdf-icons"
 import { sdfRings } from "./sdf-rings"
 import { texturedItem } from "./textured-item"
 import { texturedPlane } from "./textured-plane"
+import { transmissiveObject } from "./transmissive-object"
 import type { ExampleSpec } from "./types"
 import { valueNoise } from "./value-noise"
 
@@ -66,6 +67,7 @@ export const examples: ExampleSpec[] = [
   msdfText,
   sdfIcons,
   objectSpin,
+  transmissiveObject,
   physicsPile,
   physics3D,
   physicsPendulum,

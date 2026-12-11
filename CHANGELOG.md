@@ -7,6 +7,48 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.0.12] — 2026-12-11
+
+### Added
+
+- Transparent and transmissive `createObject` passes on both WebGPU and WebGL2:
+  - `transparent`, `depthWrite`, `cull` (`"back" | "front" | "none"`, exported
+    as `ObjectCullMode`), and `transmission` options on `ObjectOptions`.
+  - Per-frame opaque scene color snapshot with full mipmap chain bound as
+    `uSceneColor` (`@binding(4)` on WebGPU, texture unit 2 on WebGL2) whenever
+    at least one transmissive object is subscribed — zero runtime or
+    mip-generator bundle cost when unused.
+  - Built-in object fragment inputs `vScreenUv` (top-origin), `vWorldPos`, and
+    `vViewDir` on both backends, plus `uViewport` / `uCameraPos` for raw
+    `fragmentGlsl` parity on WebGL2.
+  - `textureSampleLevel(tex, sampler, uv, lod)` translation to `textureLod` in
+    `convertWgslFragmentToGlsl` (with top-origin `vScreenUv` support).
+  - Transparent phase renders after opaque scene subscribers, sorted
+    back-to-front by coarse `positionZ` depth, with premultiplied-alpha
+    blending (`ONE`, `ONE_MINUS_SRC_ALPHA`).
+- `loadGlb` / `parseGlb` enhancements:
+  - `KHR_mesh_quantization` support (`BYTE`, `UNSIGNED_BYTE`, `SHORT`,
+    `UNSIGNED_SHORT`, normalized or unnormalized) and `UNSIGNED_BYTE` indices.
+  - Scene/node hierarchy traversal baking node transforms into vertices
+    (inverse-transpose normals and winding flip on negative-determinant
+    mirrors), opt-out via `{ bakeTransforms: false }` (`LoadGlbOptions`).
+  - Primitive metadata on `GlbMesh`: `meshIndex`, `materialIndex`,
+    `materialName`, and `name`.
+- `transmissive-object` example (frosted refractive shell over opaque inner
+  core and backdrop) and `harness/transmissive.html` verification page.
+
+### Changed
+
+- `loadGlb` / `parseGlb` now emit one `GlbMesh` per scene node mesh instance
+  with node transforms baked by default (pass `{ bakeTransforms: false }` for
+  raw `json.meshes` order).
+
+### Fixed
+
+- WebGL2 `createObject` now restores blend, `depthMask`, `CULL_FACE`, and bound
+  texture units after drawing transparent or culled meshes, and `webgl2-engine`
+  resets `depthMask(true)` before clearing depth each frame.
+
 ## [0.0.11] — 2026-11-19
 
 ### Added

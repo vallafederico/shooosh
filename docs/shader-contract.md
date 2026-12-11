@@ -95,6 +95,47 @@ image's aspect ratio. On WebGL2 the translator declares a `sampler2D` for every
 texture passed to `textureSample`, and each map takes a texture unit after
 `uTexture`'s.
 
+## Objects (`createObject`)
+
+Object fragments author the same `fn fsMain() -> vec4f` entry and receive extra
+3D and screen-space inputs on both backends:
+
+| WGSL name | Type | Meaning |
+| --- | --- | --- |
+| `vUv` | `vec2f` | Mesh UV (top-origin on built-in shapes). |
+| `vNormal` | `vec3f` | World-space surface normal (normalize in fragment). |
+| `vWorldPos` | `vec3f` | World-space fragment position. |
+| `vViewDir` | `vec3f` | World-space direction from fragment to camera (`normalize(vViewDir)` for lighting/refraction). Computed against the camera-centered origin `(0, 0, distance)` before any post-projection DOM/placement NDC offset. |
+| `vScreenUv` | `vec2f` | Top-origin screen UV in `[0, 1]`, `(0, 0)` at the top-left of the canvas. |
+| `uEnvMap` | `texture_2d<f32>` | Bound when `envMap` is set and the fragment references `uEnvMap`. |
+| `uMaskMap` | `texture_2d<f32>` | Bound when `maskMap` is set and the fragment references `uMaskMap`. |
+| `uSceneColor` | `texture_2d<f32>` | Opaque scene color snapshot with full mipmap chain, bound when `transmission: true` and the fragment references `uSceneColor`. Sample with `textureSample(uSceneColor, uSampler, uv)` or `textureSampleLevel(uSceneColor, uSampler, uv, lod)` for frosted roughness. |
+
+### Raw `fragmentGlsl` parity (WebGL2)
+
+When writing a raw `#version 300 es` `fragmentGlsl` for `createObject` (instead
+of compiling WGSL via `shooosh/build` or `shooosh/compiler`), the built-in
+object vertex shader provides these exact inputs and uniforms:
+
+| GLSL declaration | Notes |
+| --- | --- |
+| `in vec3 vNormal;` | World-space normal. |
+| `in vec2 vUv;` | Mesh UV. |
+| `in vec3 vWorldPos;` | World-space fragment position. |
+| `in vec3 vViewDir;` | World-space vector from fragment toward camera (`uCameraPos.xyz - vWorldPos`). |
+| `uniform vec4 uUni[4];` | Slots `value1`…`value16`. |
+| `uniform vec4 uCameraPos;` | World-space camera position in `.xyz`. |
+| `uniform vec4 uViewport;` | `(width, height, 1.0 / width, 1.0 / height)` in backing pixels. Top-origin screen UV is `vec2(gl_FragCoord.x * uViewport.z, 1.0 - gl_FragCoord.y * uViewport.w)`. |
+| `uniform sampler2D uEnvMap;` | Texture unit 0 (`envMap`). |
+| `uniform sampler2D uMaskMap;` | Texture unit 1 (`maskMap`). |
+| `uniform sampler2D uSceneColor;` | Texture unit 2 (`transmission: true`), top-origin with mipmaps (`textureLod(uSceneColor, uv, lod)`). |
+
+Transparent/transmissive object pipelines use **premultiplied alpha** blending
+(`ONE`, `ONE_MINUS_SRC_ALPHA`). When `convertWgslFragmentToGlsl` compiles WGSL
+object shaders, `vWorldPos`, `vViewDir`, `vScreenUv`, `uViewport`,
+`uSceneColor`, and `textureSampleLevel` → `textureLod` are emitted automatically
+only when referenced.
+
 ## Backends
 
 | Backend | What happens to `shaders.fragment` |

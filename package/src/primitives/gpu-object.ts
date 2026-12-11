@@ -24,6 +24,8 @@ import {
   type GpuSampler,
   type GpuTextureView,
 } from "../engine/gpu-api";
+import { registerWebGpuMipChain } from "../engine/gpu-internals";
+import { createWebGpuMipChain } from "../loaders/mip-generator-webgpu";
 import type { UniWatchController } from "../engine/uni";
 import {
   compileGpuPipeline,
@@ -58,8 +60,8 @@ type ObjectTransform = {
   positionZ?: number;
 };
 
-/** mvp (16) + model (16) + values0..3 (16) floats. */
-const UNIFORM_FLOATS = 48;
+/** mvp (16) + model (16) + values0..3 (16) + cameraPos (4) + viewport (4) floats. */
+const UNIFORM_FLOATS = 56;
 
 const OBJECT_PREAMBLE = `struct Uni {
   mvp: mat4x4f,
@@ -68,6 +70,8 @@ const OBJECT_PREAMBLE = `struct Uni {
   values1: vec4f,
   values2: vec4f,
   values3: vec4f,
+  cameraPos: vec4f,
+  viewport: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> uUni: Uni;
@@ -76,6 +80,7 @@ struct VsOut {
   @builtin(position) position: vec4f,
   @location(0) normal: vec3f,
   @location(1) uv: vec2f,
+  @location(2) worldPos: vec3f,
 }
 
 @vertex
@@ -85,25 +90,34 @@ fn vsMain(
   @location(2) aUv: vec2f,
 ) -> VsOut {
   var out: VsOut;
+  let worldPos = uUni.model * vec4f(aPosition, 1.0);
   out.position = uUni.mvp * vec4f(aPosition, 1.0);
   out.normal = normalize((uUni.model * vec4f(aNormal, 0.0)).xyz);
   out.uv = aUv;
+  out.worldPos = worldPos.xyz;
   return out;
 }
 
 var<private> vUv: vec2f;
 var<private> vNormal: vec3f;
+var<private> vWorldPos: vec3f;
+var<private> vViewDir: vec3f;
+var<private> vScreenUv: vec2f;
 `;
 
 const SAMPLER_BINDING = `@group(0) @binding(1) var uSampler: sampler;\n`;
 const ENV_BINDING = `@group(0) @binding(2) var uEnvMap: texture_2d<f32>;\n`;
 const MASK_BINDING = `@group(0) @binding(3) var uMaskMap: texture_2d<f32>;\n`;
+const SCENE_COLOR_BINDING = `@group(0) @binding(4) var uSceneColor: texture_2d<f32>;\n`;
 
 const OBJECT_ENTRY = `
 @fragment
 fn fsEntry(in: VsOut) -> @location(0) vec4f {
   vUv = in.uv;
   vNormal = in.normal;
+  vWorldPos = in.worldPos;
+  vViewDir = select(vec3f(0.0, 0.0, 1.0), normalize(uUni.cameraPos.xyz - in.worldPos), uUni.cameraPos.w > 0.5);
+  vScreenUv = in.position.xy * uUni.viewport.zw;
   return fsMain();
 }
 `;
@@ -169,7 +183,7 @@ function resolveMapView(
   return (inner.createView() ?? null) as GpuTextureView | null;
 }
 
-/** 1×1 stand-in so a shader can name uEnvMap / uMaskMap without supplying one. */
+/** 1×1 stand-in so a shader can name uEnvMap / uMaskMap / uSceneColor without supplying one. */
 function createSolidView(
   device: GpuDevice,
   rgba: [number, number, number, number],
@@ -218,29 +232,39 @@ export function createGpuObjectRenderer(
     ? (options.placement ?? { centerX: 0, centerY: 0, scale: 1 })
     : undefined;
 
+  const isTransmission = Boolean(options.transmission);
+  if (isTransmission) {
+    registerWebGpuMipChain(createWebGpuMipChain);
+  }
+  const isTransparent = options.transparent ?? isTransmission;
+  const depthWrite = options.depthWrite ?? !isTransparent;
+  const cullMode = options.cull ?? "none";
+
   const geometry = createObjectGeometry(options.shape ?? "cube");
   const fragment = resolveObjectFragment(options);
-  const usesEnvMap = /\buEnvMap\b/.test(fragment);
-  const usesMaskMap = /\buMaskMap\b/.test(fragment);
-  const usesSampler = usesEnvMap || usesMaskMap;
+  const strippedFragment = fragment.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "");
+  const usesEnvMap = /\buEnvMap\b/.test(strippedFragment);
+  const usesMaskMap = /\buMaskMap\b/.test(strippedFragment);
+  const usesSceneColor = /\buSceneColor\b/.test(strippedFragment);
+  const usesSampler = usesEnvMap || usesMaskMap || usesSceneColor;
 
   const code = [
     OBJECT_PREAMBLE,
     usesSampler ? SAMPLER_BINDING : "",
     usesEnvMap ? ENV_BINDING : "",
     usesMaskMap ? MASK_BINDING : "",
+    usesSceneColor ? SCENE_COLOR_BINDING : "",
     fragment.replace(/\r/g, "").replace(/@fragment\s+/g, ""),
     OBJECT_ENTRY,
   ].join("");
 
   const program: GpuProgram = compileGpuPipeline(device, code, format, "object", {
     vertexBuffers: VERTEX_BUFFERS,
-    depthStencil: sceneDepthStencil({ write: true, compare: "less" }),
-    // Opaque mesh — skip the plane's premultiplied blend.
-    blend: null,
-    // No back-face culling: WebGPU's front-face winding is mirrored against
-    // WebGL2's, and the depth buffer already resolves overlap correctly.
-    primitive: { topology: "triangle-list", cullMode: "none" },
+    depthStencil: sceneDepthStencil({ write: depthWrite, compare: "less" }),
+    // Transparent / transmissive objects use the engine's premultiplied blend;
+    // opaque objects skip blending.
+    blend: isTransparent ? undefined : null,
+    primitive: { topology: "triangle-list", cullMode },
   });
 
   const vertexBuffer = createStaticBuffer(
@@ -271,6 +295,7 @@ export function createGpuObjectRenderer(
       label: "object-sampler",
       magFilter: "linear",
       minFilter: "linear",
+      mipmapFilter: "linear",
       addressModeU: "clamp-to-edge",
       addressModeV: "clamp-to-edge",
     });
@@ -289,12 +314,16 @@ export function createGpuObjectRenderer(
       maskView = fallbackBlack.view;
     }
   }
+  if (usesSceneColor && !fallbackBlack) {
+    fallbackBlack = createSolidView(device, [0, 0, 0, 255], "object-scene-fallback");
+  }
 
   let uniValues = uni.toFloat32(16);
   const unsubscribeUni = uni.subscribe(() => {
     uniValues = uni.toFloat32(16);
   });
   let bindGroup: GpuBindGroup | null = null;
+  let boundSceneColorId = -2;
 
   return {
     render(nextFrame) {
@@ -320,6 +349,17 @@ export function createGpuObjectRenderer(
       const cullingEnabled = !useScreenPlacement && (options.frustumCulling ?? true);
       if (cullingEnabled && !isMvpVisible(mvp)) return false;
 
+      const nextSceneColorView = usesSceneColor
+        ? (frame.sceneColorView ?? fallbackBlack!.view)
+        : null;
+      const nextSceneColorId = usesSceneColor
+        ? (frame.sceneColorView ? (frame.sceneColorId ?? 0) : -1)
+        : -2;
+      if (usesSceneColor && boundSceneColorId !== nextSceneColorId) {
+        bindGroup = null;
+        boundSceneColorId = nextSceneColorId;
+      }
+
       if (!bindGroup) {
         const entries: Array<{ binding: number; resource: GpuBindGroupEntryResource }> = [
           { binding: 0, resource: { buffer: uniformBuffer } },
@@ -327,6 +367,7 @@ export function createGpuObjectRenderer(
         if (sampler) entries.push({ binding: 1, resource: sampler });
         if (envView) entries.push({ binding: 2, resource: envView });
         if (maskView) entries.push({ binding: 3, resource: maskView });
+        if (nextSceneColorView) entries.push({ binding: 4, resource: nextSceneColorView });
         bindGroup = device.createBindGroup({
           label: "object-bind",
           layout: pipeline.getBindGroupLayout(0),
@@ -334,9 +375,22 @@ export function createGpuObjectRenderer(
         });
       }
 
+      const camEnabled = options.camera?.enabled ?? true;
+      const distance = options.camera?.distance ?? 2.6;
+      const vw = Math.max(1, nextFrame.canvas.width);
+      const vh = Math.max(1, nextFrame.canvas.height);
+
       uniformValues.set(mvp, 0);
       uniformValues.set(model, 16);
       uniformValues.set(uniValues, 32);
+      uniformValues[48] = 0;
+      uniformValues[49] = 0;
+      uniformValues[50] = camEnabled ? distance : 0;
+      uniformValues[51] = camEnabled ? 1 : 0;
+      uniformValues[52] = vw;
+      uniformValues[53] = vh;
+      uniformValues[54] = 1 / vw;
+      uniformValues[55] = 1 / vh;
       writeBufferFromArray(device, uniformBuffer, uniformValues);
 
       const pass = frame.pass;

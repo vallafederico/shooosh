@@ -75,7 +75,7 @@ export {
   type ObjectController,
 } from "./src/primitives/object-wrapper";
 export type { ItemOptions, ItemMaps } from "./src/primitives/item";
-export type { ObjectOptions, ObjectShaders, ScreenPlacement } from "./src/primitives/object";
+export type { ObjectOptions, ObjectShaders, ObjectCullMode, ScreenPlacement } from "./src/primitives/object";
 export type { FullscreenPlaneShaders } from "./src/primitives/plane";
 export {
   createParticles,
@@ -112,7 +112,7 @@ export {
   type TextureFitMode,
   type TextureUvTransform,
 } from "./src/loaders/texture-loader";
-export { loadGlb, type GlbMesh } from "./src/loaders/glb-loader";
+export { loadGlb, type GlbMesh, type LoadGlbOptions } from "./src/loaders/glb-loader";
 
 // Input helpers
 export {

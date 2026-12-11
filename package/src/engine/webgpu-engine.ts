@@ -41,12 +41,14 @@ import {
   GPU_DEPTH_FORMAT,
   GPU_TEXTURE_USAGE,
   type GpuCanvasContext,
+  type GpuCommandEncoder,
   type GpuDevice,
   type GpuTexture,
   type GpuTextureView,
 } from "./gpu-api";
 import {
   clearGpuInternals,
+  getWebGpuMipChain,
   registerGpuInternals,
   type GpuPreRenderContext,
 } from "./gpu-internals";
@@ -60,6 +62,19 @@ import type {
   WebGpuRenderTarget,
   WebGLEngine,
 } from "./engine";
+
+type WebGpuSceneColorTarget = {
+  id: number;
+  texture: GpuTexture;
+  view: GpuTextureView;
+  width: number;
+  height: number;
+  mipChain: { encode: (encoder: GpuCommandEncoder) => void } | null;
+  destroy: () => void;
+};
+
+const mipLevelCountFor = (width: number, height: number) =>
+  Math.floor(Math.log2(Math.max(1, width, height))) + 1;
 
 export async function createWebGpuEngine(
   canvas: HTMLCanvasElement,
@@ -99,10 +114,13 @@ export async function createWebGpuEngine(
   let clearColor = baseClearColor;
   let configuredWidth = 0;
   let configuredHeight = 0;
+  let configuredCopySrc = false;
   let preRenderSubscriberId = 1;
+  let nextSceneColorId = 1;
   let sceneTarget: WebGpuRenderTarget | null = null;
   /** The overlay stage (`onRender(…, { overlay: true })`), when post runs. */
   let overlayTarget: WebGpuRenderTarget | null = null;
+  let sceneColorTarget: WebGpuSceneColorTarget | null = null;
   let depthTexture: GpuTexture | null = null;
   let depthView: GpuTextureView | null = null;
   let depthWidth = 0;
@@ -117,17 +135,27 @@ export async function createWebGpuEngine(
     (ctx: GpuPreRenderContext) => void
   >();
 
-  const configureContext = (gpuContext: GpuCanvasContext, width: number, height: number) => {
+  const configureContext = (
+    gpuContext: GpuCanvasContext,
+    width: number,
+    height: number,
+    copySrc = configuredCopySrc,
+  ) => {
     gpuContext.configure({
       device,
       format,
       alphaMode: "premultiplied",
       // COPY_DST lets post copy the scene straight to the canvas while its
-      // pipelines are still compiling, instead of presenting nothing.
-      usage: GPU_TEXTURE_USAGE.RENDER_ATTACHMENT | GPU_TEXTURE_USAGE.COPY_DST,
+      // pipelines are still compiling; COPY_SRC is added lazily on the first
+      // transmission frame so non-transmissive scenes keep swapchain fast paths.
+      usage:
+        GPU_TEXTURE_USAGE.RENDER_ATTACHMENT |
+        GPU_TEXTURE_USAGE.COPY_DST |
+        (copySrc ? GPU_TEXTURE_USAGE.COPY_SRC : 0),
     });
     configuredWidth = width;
     configuredHeight = height;
+    configuredCopySrc = copySrc;
   };
 
   const createSceneTarget = (width: number, height: number): WebGpuRenderTarget => {
@@ -151,6 +179,37 @@ export async function createWebGpuEngine(
       createView() {
         return view;
       },
+      destroy() {
+        texture.destroy();
+      },
+    };
+  };
+
+  const createSceneColorTarget = (
+    width: number,
+    height: number,
+  ): WebGpuSceneColorTarget => {
+    const createMipChain = getWebGpuMipChain();
+    const mipLevelCount = createMipChain ? mipLevelCountFor(width, height) : 1;
+    const texture = device.createTexture({
+      label: "shooosh-scene-color",
+      size: { width, height },
+      format,
+      mipLevelCount,
+      usage:
+        GPU_TEXTURE_USAGE.TEXTURE_BINDING |
+        GPU_TEXTURE_USAGE.COPY_DST |
+        GPU_TEXTURE_USAGE.RENDER_ATTACHMENT,
+    });
+    return {
+      id: nextSceneColorId++,
+      texture,
+      view: texture.createView(),
+      width,
+      height,
+      mipChain: createMipChain
+        ? createMipChain(device, texture, format, mipLevelCount, "shooosh-scene-color")
+        : null,
       destroy() {
         texture.destroy();
       },
@@ -200,6 +259,15 @@ export async function createWebGpuEngine(
     return overlayTarget;
   };
 
+  const ensureSceneColorTarget = () => {
+    if (sceneColorTarget && !sceneColorTarget.mipChain && getWebGpuMipChain()) {
+      sceneColorTarget.destroy();
+      sceneColorTarget = null;
+    }
+    sceneColorTarget = ensureSizedTarget(canvas, sceneColorTarget, createSceneColorTarget);
+    return sceneColorTarget;
+  };
+
   const maxCanvasDimension = (device as GpuDevice & { limits?: { maxTextureDimension2D?: number } }).limits?.maxTextureDimension2D ?? 8192;
   const resize = () => {
     const { ratio, width, height } = computeCanvasSize(canvas, options.dpr?.max, options.dpr?.scale, maxCanvasDimension);
@@ -212,6 +280,8 @@ export async function createWebGpuEngine(
       sceneTarget = null;
       overlayTarget?.destroy();
       overlayTarget = null;
+      sceneColorTarget?.destroy();
+      sceneColorTarget = null;
       releaseDepth();
     }
     if (didResize || configuredWidth !== width || configuredHeight !== height) {
@@ -245,10 +315,16 @@ export async function createWebGpuEngine(
     });
 
     const hasPost = subscribers.hasPostSubscribers();
+    const hasTransparent = subscribers.hasTransparentSubscribers();
+    const hasTransmission = subscribers.hasTransmissionSubscribers();
     const scene = hasPost ? ensureSceneTarget() : null;
     // With post, overlay subscribers get their own target for the chain to
     // composite; without, they draw last into the same pass.
-    const overlay = scene && subscribers.hasOverlaySubscribers() ? ensureOverlayTarget() : null;
+    const hasOverlay = subscribers.hasOverlaySubscribers();
+    const overlay = scene && hasOverlay ? ensureOverlayTarget() : null;
+    if (hasTransmission && !scene && !configuredCopySrc) {
+      configureContext(context, canvas.width, canvas.height, true);
+    }
 
     // Acquired on demand: when post is not ready to draw, nothing touches the
     // canvas and the browser keeps presenting the previous frame.
@@ -263,10 +339,13 @@ export async function createWebGpuEngine(
       return canvasView;
     };
 
+    const colorView = scene ? scene.view : getCanvasView();
+    const depthViewNow = ensureDepthView();
+
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
-          view: scene ? scene.view : getCanvasView(),
+          view: colorView,
           clearValue: {
             r: clearColor.r * clearColor.a,
             g: clearColor.g * clearColor.a,
@@ -278,11 +357,11 @@ export async function createWebGpuEngine(
         },
       ],
       depthStencilAttachment: {
-        view: ensureDepthView(),
+        view: depthViewNow,
         depthClearValue: 1,
         depthLoadOp: "clear",
-        // Nothing reads depth after the pass — discard skips the writeback.
-        depthStoreOp: "discard",
+        // Keep depth only when a second pass needs it for transmissive objects.
+        depthStoreOp: hasTransmission ? "store" : "discard",
       },
     });
 
@@ -297,18 +376,77 @@ export async function createWebGpuEngine(
       backend: "webgpu",
     };
 
-    const runStage = (stage: "scene" | "overlay" | undefined) =>
-      subscribers.getSortedRenderSubscribers(stage).forEach(({ callback }) => {
+    const runCallbacks = (list: Array<{ callback: (frame: EngineFrame) => void }>) => {
+      list.forEach(({ callback }) => {
         try {
           callback(frame);
         } catch (error) {
           console.warn("Render callback failed, skipping subscriber:", error);
         }
       });
+    };
 
-    runWithGpuFrame({ device, context, format, encoder, pass }, () => runStage(overlay ? "scene" : undefined));
+    const inlineOverlay = !overlay && hasOverlay;
+    runWithGpuFrame({ device, context, format, encoder, pass }, () => {
+      runCallbacks(subscribers.getSortedRenderSubscribers(overlay || inlineOverlay ? "scene" : undefined));
+      if (hasTransparent && !hasTransmission) {
+        runCallbacks(subscribers.getSortedTransparentSubscribers());
+      }
+      if (inlineOverlay && !hasTransmission) {
+        runCallbacks(subscribers.getSortedRenderSubscribers("overlay"));
+      }
+    });
 
     pass.end();
+
+    if (hasTransmission) {
+      const sceneColor = ensureSceneColorTarget();
+      const sourceTexture = scene ? (scene.texture as GpuTexture) : getCanvasTexture();
+      encoder.copyTextureToTexture?.(
+        { texture: sourceTexture },
+        { texture: sceneColor.texture, mipLevel: 0 },
+        { width: sceneColor.width, height: sceneColor.height },
+      );
+      sceneColor.mipChain?.encode(encoder);
+
+      const transparentPass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: colorView,
+            loadOp: "load",
+            storeOp: "store",
+          },
+        ],
+        depthStencilAttachment: {
+          view: depthViewNow,
+          depthLoadOp: "load",
+          depthStoreOp: "discard",
+        },
+      });
+
+      runWithGpuFrame(
+        {
+          device,
+          context,
+          format,
+          encoder,
+          pass: transparentPass,
+          sceneColorView: sceneColor.view,
+          sceneColorId: sceneColor.id,
+        },
+        () => {
+          runCallbacks(subscribers.getSortedTransparentSubscribers());
+          if (inlineOverlay) {
+            runCallbacks(subscribers.getSortedRenderSubscribers("overlay"));
+          }
+        },
+      );
+
+      transparentPass.end();
+      if (!sceneColor.mipChain && getWebGpuMipChain()) {
+        loop.requestFrame();
+      }
+    }
 
     if (overlay) {
       const overlayPass = encoder.beginRenderPass({
@@ -322,7 +460,9 @@ export async function createWebGpuEngine(
           depthStoreOp: "discard",
         },
       });
-      runWithGpuFrame({ device, context, format, encoder, pass: overlayPass }, () => runStage("overlay"));
+      runWithGpuFrame({ device, context, format, encoder, pass: overlayPass }, () =>
+        runCallbacks(subscribers.getSortedRenderSubscribers("overlay")),
+      );
       overlayPass.end();
     }
 
@@ -410,6 +550,8 @@ export async function createWebGpuEngine(
       sceneTarget = null;
       overlayTarget?.destroy();
       overlayTarget = null;
+      sceneColorTarget?.destroy();
+      sceneColorTarget = null;
       releaseDepth();
       (context as typeof context & { unconfigure?: () => void }).unconfigure?.();
       subscribers.clear();

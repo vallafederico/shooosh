@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test"
 import type { GpuDevice, GpuTexture } from "../engine/gpu-api"
-import { generateWebGpuMipmaps, mipLevelCountFor } from "./mip-generator-webgpu"
+import {
+  createWebGpuMipChain,
+  generateWebGpuMipmaps,
+  mipLevelCountFor,
+} from "./mip-generator-webgpu"
 
 function createMockDevice() {
   const calls = {
@@ -88,4 +92,20 @@ test("a single-level texture is a no-op", () => {
   generateWebGpuMipmaps(device, createMockTexture().texture, "rgba8unorm", 1)
   expect(calls.passes.length).toBe(0)
   expect(calls.submits).toBe(0)
+})
+
+test("createWebGpuMipChain prebuilds views/bindGroups and encodes into an existing encoder", () => {
+  const { device, calls } = createMockDevice()
+  const { texture, views } = createMockTexture()
+  const chain = createWebGpuMipChain(device, texture, "bgra8unorm", 4)
+  expect(chain).not.toBeNull()
+  expect(views.length).toBe(4)
+  expect(calls.bindGroups).toBe(3)
+
+  const encoder = device.createCommandEncoder()
+  chain!.encode(encoder)
+  chain!.encode(encoder)
+  expect(calls.passes.length).toBe(6)
+  expect(calls.bindGroups).toBe(3) // reused, no per-frame allocation
+  expect(calls.submits).toBe(0) // caller owns submission
 })

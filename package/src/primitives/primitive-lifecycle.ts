@@ -41,6 +41,12 @@ export function createPrimitiveLifecycle<
   layer: number;
   /** Render in the engine's overlay stage (see RenderSubscriptionOptions). */
   overlay?: boolean;
+  /** Render phase for engine.onRender. */
+  phase?: "opaque" | "transparent";
+  /** Request opaque scene-colour snapshot before transparent draws. */
+  transmission?: boolean;
+  /** Back-to-front sort depth callback for transparent primitives. */
+  getSortDepth?: () => number;
   /** Build the backend renderer. Return null while the gpu-* chunk loads. */
   createRenderer: (frame: EngineFrame) => TRenderer | null;
   /** Runs once right after the renderer is created (flush queued updates). */
@@ -79,7 +85,13 @@ export function createPrimitiveLifecycle<
     options.renderFrame(renderer, frame);
   };
   const subscribe = () =>
-    (options.engine ?? getDefaultEngine())!.onRender(render, { layer, overlay: options.overlay });
+    (options.engine ?? getDefaultEngine())!.onRender(render, {
+      layer,
+      overlay: options.overlay,
+      phase: options.phase,
+      transmission: options.transmission,
+      getSortDepth: options.getSortDepth,
+    });
 
   const entry: PendingEntry = {
     attach() {

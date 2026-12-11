@@ -129,7 +129,7 @@ The whole public API runs on both backends. Where they differ:
 - `#version 300 es` fragments are a WebGL2 escape hatch. On WebGPU they are ignored with a warning and the default WGSL fragment is used, so author WGSL (or convert with `convertGlslFragmentToWgsl`).
 - Post effects need `fragmentShaderWgsl` to run on WebGPU; a GLSL-only `applyEffect` is skipped with a warning. `textureUniforms` bind on both backends: WGSL gets each as `texture_2d<f32>` (binding 5+, sample with `uSampler`), GLSL as `uniform sampler2D`. On WebGPU a resolver may return `{ view }` (e.g. a `createCompute` ping-pong's `readView`, read every frame) or a `loadTexture` handle; use a filterable format (rgba16float, not rgba32float).
 - `createParticles` draws `gl.POINTS` on WebGL2 and instanced quads on WebGPU (no `gl_PointSize` there); the disc falloff matches.
-- `createObject` depth-tests against the engine depth buffer on WebGPU and does not back-face cull; `shaders.fragmentGlsl` falls back to the default material there.
+- `createObject` depth-tests against the engine depth buffer on both backends, defaults to `cull: "none"` (supports `"back" | "front" | "none"`), and supports transparent/transmissive passes; `shaders.fragmentGlsl` is WebGL2-only (WebGPU falls back to the default material when no WGSL `fragment` is given).
 - `loadTexture` picks the backend from the running engine, so load textures **after** `createScene()` / `acquireLayer()` resolves. A WebGL2 handle passed to a WebGPU draw is ignored with a warning.
 - Texture fit: `loadTexture(src, { fit: "cover" })` + `createItem` / `createScreen` `{ texture, textureFit }`. Sample with `fitUv(vUv)`. Helpers: `resolveTextureUvTransform`, `applyTextureUv`, `textureFitToUni` (packs value5–8).
 - `loadTexture` does not flip by default — `vUv` is top-origin on both backends. Env/matcap maps (`dir.xy * 0.5 + 0.5`) use the same default upload.
@@ -178,6 +178,43 @@ See the [Rapier 3D recipe](../examples/physics.md) for body/quaternion mapping.
 
 Optional quaternion/pose helpers live in [`shooosh/utils`](./utils.md), imported
 explicitly; the root and DOM renderer do not depend on them.
+
+### Transparent and transmissive objects
+
+`createObject` accepts four rendering options on both WebGPU and WebGL2:
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `transparent` | `boolean` | `false` (`true` when `transmission` is set) | Enables premultiplied-alpha blending (`ONE`, `ONE_MINUS_SRC_ALPHA`), disables depth writes (keeps depth testing), and moves the object to the transparent phase. |
+| `depthWrite` | `boolean` | `!transparent` | Explicitly override depth-buffer writes. |
+| `cull` | `ObjectCullMode` (`"back" \| "front" \| "none"`) | `"none"` | Triangle face culling mode. |
+| `transmission` | `boolean` | `false` | Copies the opaque scene color once per frame before transparent objects draw, generates a full mip chain (lazy-loaded on WebGPU), and binds it as `uSceneColor` (+ mipmap-filtered sampler) for frosted/refractive shaders. Zero runtime or mip-generator bundle cost when unused. |
+
+Transparent and transmissive objects draw in the transparent phase **after all
+opaque scene subscribers regardless of `layer`** (overlay subscribers with
+`overlay: true` still draw last). Within the transparent phase, objects are
+sorted back-to-front by a coarse `positionZ` depth heuristic
+(`positionZ - camera.distance` when the camera is enabled, otherwise
+`positionZ`; ties preserve insertion order).
+
+Object fragments receive `vScreenUv` (top-origin), `vWorldPos`, and `vViewDir`
+alongside `vNormal` and `vUv`, and can sample `uSceneColor` with
+`textureSample` or `textureSampleLevel` (translated to `textureLod` on WebGL2).
+See [shader-contract.md](./shader-contract.md#objects-createobject) and
+[`examples/transmissive-object.ts`](../examples/transmissive-object.ts).
+
+### `loadGlb` / `parseGlb`
+
+`loadGlb(url, options?)` / `parseGlb(data, options?)` decodes glTF 2.0 geometry
+(positions, normals, `TEXCOORD_0`, and indices — including
+`KHR_mesh_quantization` `int8`/`uint8`/`int16`/`uint16` normalized or
+unnormalized attributes and `uint8` indices), walks the default glTF scene's
+node hierarchy to bake node transforms into each emitted `GlbMesh` (updating
+normals via inverse-transpose and flipping winding on negative-scale mirrors),
+and exposes `meshIndex`, `materialIndex`, `materialName`, and `name` so callers
+can group instances or map glTF materials to opaque vs. transparent/transmissive
+`createObject` passes. Pass `{ bakeTransforms: false }` to skip scene traversal
+and emit `json.meshes` directly in raw mesh order.
 
 ## Optional model and rig workflows
 

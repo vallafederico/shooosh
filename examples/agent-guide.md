@@ -82,6 +82,7 @@ the intended backend path, not a claim of exhaustive visual parity or accessibil
 | [sdf-rings](./sdf-rings.ts) | Canvas | [handle.ts](./handle.ts), [types.ts](./types.ts) | Both; retain the shader and frame updates together. |
 | [textured-item](./textured-item.ts) | Host containing `[data-card]` children | [make-texture.ts](./make-texture.ts), [types.ts](./types.ts) | Both; retain the shader and frame updates together. |
 | [textured-plane](./textured-plane.ts) | Canvas | [handle.ts](./handle.ts), [make-texture.ts](./make-texture.ts), [types.ts](./types.ts) | Both; retain the shader and frame updates together. |
+| [transmissive-object](./transmissive-object.ts) | Canvas | [transmissive-object.wgsl](./transmissive-object.wgsl), [transmissive-object-core.wgsl](./transmissive-object-core.wgsl), [transmissive-object-backdrop.wgsl](./transmissive-object-backdrop.wgsl), [types.ts](./types.ts), [shaders.d.ts](./shaders.d.ts) | Both; also imports `shooosh/utility` (`createSpinner`). Uses `transparent`, `transmission`, `cull: "back"`, and `uSceneColor` mip sampling. |
 | [value-noise](./value-noise.ts) | Canvas | [handle.ts](./handle.ts), [types.ts](./types.ts) | Both; retain the shader and frame updates together. |
 
 ## Mount and own the lifecycle

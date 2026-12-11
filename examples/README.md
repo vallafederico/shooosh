@@ -1,6 +1,5 @@
 # Examples
 
-
 **Unreleased shader setup:** copy the recipe's `.wgsl` imports and enable
 `shoooshShaders` from `shooosh/build`. Live examples use prepared shader data and
 `createCanvasScene` where appropriate. See [bundle setups](../docs/bundle-setup.md).
@@ -41,6 +40,7 @@ bundle and runtime checks but are not marked production-ready.
 | [physics-pile.ts](./physics-pile.ts) | Rapier 2D + `createObject` | Falling blocks, collisions, sleeping and impulses ([guide](./physics.md)) |
 | [physics-pendulum.ts](./physics-pendulum.ts) | Rapier 2D + `createObject` | Four revolute joints, damping and impulses ([guide](./physics.md)) |
 | [object-spin.ts](./object-spin.ts) | `createObject` | Rounded box + lit WGSL, spinning |
+| [transmissive-object.ts](./transmissive-object.ts) | `createObject` (`transparent`, `transmission`) + `createSpinner` | Opaque hardware core inside a frosted, refracting rounded cube; drag to spin, both backends |
 | [object-env.ts](./object-env.ts) | `createObject` + `loadTexture(..., { flipY: false })` | Cube sampling `uEnvMap` |
 | [fabric-sheen.ts](./fabric-sheen.ts) **WIP** | `createObject` + independent WGSL material helpers | Static diffuse/sheen/coat comparison; [controls and copy guide](./fabric-sheen.md) |
 | [object-pbr.ts](./object-pbr.ts) | `createObject` + [pbr-shaders](./pbr-shaders.ts) | Cook–Torrance GGX + env IBL (3 materials) |

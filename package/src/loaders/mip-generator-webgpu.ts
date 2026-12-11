@@ -14,10 +14,13 @@
 
 import {
   GPU_SHADER_STAGE,
+  type GpuBindGroup,
+  type GpuCommandEncoder,
   type GpuDevice,
   type GpuRenderPipeline,
   type GpuSampler,
   type GpuTexture,
+  type GpuTextureView,
 } from "../engine/gpu-api";
 
 const MIP_WGSL = `struct VsOut {
@@ -107,6 +110,73 @@ function getPipeline(device: GpuDevice, format: string): GpuRenderPipeline {
   return pipeline;
 }
 
+export type WebGpuMipChain = {
+  encode: (encoder: GpuCommandEncoder) => void;
+};
+
+/**
+ * Pre-build per-level views and bind groups for a persistent texture that
+ * regenerates its mip chain every frame (e.g. transmission `uSceneColor`),
+ * avoiding per-frame allocations.
+ */
+export function createWebGpuMipChain(
+  device: GpuDevice,
+  texture: GpuTexture,
+  format: string,
+  mipLevelCount: number,
+  label = "shooosh-texture",
+): WebGpuMipChain {
+  if (mipLevelCount < 2) {
+    return { encode() {} };
+  }
+  const generator = getGenerator(device);
+  const pipeline = getPipeline(device, format);
+  const steps: Array<{ targetView: GpuTextureView; bindGroup: GpuBindGroup; label: string }> = [];
+  let sourceView = texture.createView({ baseMipLevel: 0, mipLevelCount: 1 });
+  for (let level = 1; level < mipLevelCount; level += 1) {
+    const targetView = texture.createView({ baseMipLevel: level, mipLevelCount: 1 });
+    const bindGroup = device.createBindGroup({
+      label: `${label}-mip-${level}-bind`,
+      layout: generator.layout,
+      entries: [
+        { binding: 0, resource: generator.sampler },
+        { binding: 1, resource: sourceView },
+      ],
+    });
+    steps.push({ targetView, bindGroup, label: `${label}-mip-${level}` });
+    sourceView = targetView;
+  }
+  return {
+    encode(encoder: GpuCommandEncoder) {
+      for (const step of steps) {
+        const pass = encoder.beginRenderPass({
+          label: step.label,
+          colorAttachments: [
+            { view: step.targetView, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] },
+          ],
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, step.bindGroup);
+        pass.draw(3);
+        pass.end();
+      }
+    },
+  };
+}
+
+/** Encode levels 1..mipLevelCount-1 of `texture` into an existing encoder. */
+export function encodeWebGpuMipmaps(
+  device: GpuDevice,
+  encoder: GpuCommandEncoder,
+  texture: GpuTexture,
+  format: string,
+  mipLevelCount: number,
+  label = "shooosh-texture",
+): void {
+  if (mipLevelCount < 2) return;
+  createWebGpuMipChain(device, texture, format, mipLevelCount, label).encode(encoder);
+}
+
 /** Render levels 1..mipLevelCount-1 of `texture` from level 0. */
 export function generateWebGpuMipmaps(
   device: GpuDevice,
@@ -116,35 +186,7 @@ export function generateWebGpuMipmaps(
   label = "shooosh-texture",
 ): void {
   if (mipLevelCount < 2) return;
-  const generator = getGenerator(device);
-  const pipeline = getPipeline(device, format);
   const encoder = device.createCommandEncoder({ label: `${label}-mips` });
-
-  let sourceView = texture.createView({ baseMipLevel: 0, mipLevelCount: 1 });
-  for (let level = 1; level < mipLevelCount; level += 1) {
-    const targetView = texture.createView({ baseMipLevel: level, mipLevelCount: 1 });
-    const pass = encoder.beginRenderPass({
-      label: `${label}-mip-${level}`,
-      colorAttachments: [
-        { view: targetView, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] },
-      ],
-    });
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(
-      0,
-      device.createBindGroup({
-        label: `${label}-mip-${level}-bind`,
-        layout: generator.layout,
-        entries: [
-          { binding: 0, resource: generator.sampler },
-          { binding: 1, resource: sourceView },
-        ],
-      }),
-    );
-    pass.draw(3);
-    pass.end();
-    sourceView = targetView;
-  }
-
+  encodeWebGpuMipmaps(device, encoder, texture, format, mipLevelCount, label);
   device.queue.submit([encoder.finish()]);
 }

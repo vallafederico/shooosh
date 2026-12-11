@@ -106,6 +106,21 @@ export type RenderSubscriptionOptions = {
    * on top of the scene.
    */
   overlay?: boolean;
+  /**
+   * Render phase. `"opaque"` (default) draws in layer order before `"transparent"`,
+   * which draws back-to-front after all opaque subscribers.
+   */
+  phase?: "opaque" | "transparent";
+  /**
+   * Request a once-per-frame mipmapped copy of the opaque colour buffer
+   * (`uSceneColor`) before transparent subscribers draw. Zero cost when unused.
+   */
+  transmission?: boolean;
+  /**
+   * Sort key for back-to-front ordering within the transparent phase (smaller
+   * values = farther from camera = drawn first).
+   */
+  getSortDepth?: () => number;
 };
 
 export type EngineOptions = {

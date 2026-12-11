@@ -1,6 +1,10 @@
-import { computeObjectMatrices, createObjectMatrixScratch } from "./object.utils"
+import {
+  computeObjectMatrices,
+  createCubeGeometry,
+  createObjectMatrixScratch,
+  createRoundedBoxGeometry,
+} from "./object.utils"
 import { expect, test } from "bun:test"
-import { createRoundedBoxGeometry } from "./object.utils"
 
 test("rounded box edge vertices from adjacent faces coincide", () => {
   const geo = createRoundedBoxGeometry({
@@ -53,6 +57,32 @@ test("rounded box with zero rounding matches sharp extents", () => {
   expect(maxAbs).toBeCloseTo(1, 5)
 })
 
+test("cube and rounded box triangles have outward CCW winding on all 6 faces", () => {
+  for (const geo of [
+    createCubeGeometry(1.2),
+    createRoundedBoxGeometry({ width: 1.2, height: 1.2, depth: 1.2, rounding: 0.16 }),
+  ]) {
+    const { vertices, indices, vertexStride } = geo
+    for (let i = 0; i < indices.length; i += 3) {
+      const a = indices[i]! * vertexStride
+      const b = indices[i + 1]! * vertexStride
+      const c = indices[i + 2]! * vertexStride
+      const e1x = vertices[b]! - vertices[a]!
+      const e1y = vertices[b + 1]! - vertices[a + 1]!
+      const e1z = vertices[b + 2]! - vertices[a + 2]!
+      const e2x = vertices[c]! - vertices[a]!
+      const e2y = vertices[c + 1]! - vertices[a + 1]!
+      const e2z = vertices[c + 2]! - vertices[a + 2]!
+      const cx = e1y * e2z - e1z * e2y
+      const cy = e1z * e2x - e1x * e2z
+      const cz = e1x * e2y - e1y * e2x
+      const nx = vertices[a + 3]! + vertices[b + 3]! + vertices[c + 3]!
+      const ny = vertices[a + 4]! + vertices[b + 4]! + vertices[c + 4]!
+      const nz = vertices[a + 5]! + vertices[b + 5]! + vertices[c + 5]!
+      expect(cx * nx + cy * ny + cz * nz).toBeGreaterThan(0)
+    }
+  }
+})
 
 test("object translation follows rotation/scale and affects perspective depth on both backends", () => {
   for (const zeroToOneDepth of [false, true]) {

@@ -171,12 +171,12 @@ export function createRoundedBoxGeometry(params: {
     },
     {
       normal: [0, 1, 0],
-      flip: false,
+      flip: true,
       corner: (i, j) => [-hx + (2 * hx * i) / N, hy, -hz + (2 * hz * j) / N],
     },
     {
       normal: [0, -1, 0],
-      flip: true,
+      flip: false,
       corner: (i, j) => [-hx + (2 * hx * i) / N, -hy, -hz + (2 * hz * j) / N],
     },
   ];

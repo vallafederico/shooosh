@@ -14,6 +14,12 @@ import { FIT_UV_GLSL, extractFunctionBody } from "./wgsl-wrap";
 type WgslCompatOptions = {
   includeUv?: boolean;
   includeNormal?: boolean;
+  /**
+   * Allow object-only fragment inputs (`vScreenUv`, `vWorldPos`, `vViewDir`,
+   * `uSceneColor`). Pass `false` for non-object targets (item/plane/screen) to
+   * reject them instead of emitting undeclared or unbound uniforms.
+   */
+  includeObjectInputs?: boolean;
 };
 
 type ScalarOrVectorType =
@@ -99,7 +105,7 @@ function inferExprType(
   if (/\.[xy]{2}\b/.test(value) || /\.[st]{2}\b/.test(value)) return "vec2";
   if (/\.[xyz]{3}\b/.test(value) || /\.[rgb]{3}\b/.test(value)) return "vec3";
   if (/\.[xyzw]{4}\b/.test(value) || /\.[rgba]{4}\b/.test(value)) return "vec4";
-  if (/texture(Sample|Size)?\s*\(/.test(value)) {
+  if (/texture(Sample|SampleLevel|Lod|Size)?\s*\(/.test(value)) {
     if (/textureSize\s*\(/.test(value)) return "vec2";
     return "vec4";
   }
@@ -164,6 +170,60 @@ function extractFsMainBody(source: string) {
   return extractFunctionBody(source, /\b(?:fn|vec4)\s+fsMain\s*\(/);
 }
 
+/**
+ * Rewrite `textureSample(tex, sampler, uv)` → `texture(tex, uv)` and
+ * `textureSampleLevel(tex, sampler, uv, lod)` → `textureLod(tex, uv, lod)`,
+ * respecting nested parentheses in arguments (e.g. `clamp(vScreenUv + off, ...)`).
+ */
+function rewriteTextureSamples(source: string, sampled: Set<string>): string {
+  const callRe = /\b(textureSampleLevel|textureSample)\s*\(/g;
+  let result = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = callRe.exec(source)) !== null) {
+    const fnName = match[1]!;
+    const openIdx = callRe.lastIndex - 1;
+    let depth = 1;
+    let i = openIdx + 1;
+    const args: string[] = [];
+    let argStart = i;
+    while (i < source.length && depth > 0) {
+      const ch = source[i];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          args.push(source.slice(argStart, i).trim());
+        }
+      } else if (ch === "," && depth === 1) {
+        args.push(source.slice(argStart, i).trim());
+        argStart = i + 1;
+      }
+      i += 1;
+    }
+    if (depth !== 0) {
+      throw new Error(`Unbalanced parentheses in ${fnName}(...) call.`);
+    }
+    result += source.slice(cursor, match.index);
+    const tex = args[0] ?? "";
+    if (/^[A-Za-z_]\w*$/.test(tex)) sampled.add(tex);
+    if (fnName === "textureSampleLevel" && args.length >= 4) {
+      const uv = rewriteTextureSamples(args[2]!, sampled);
+      const lod = rewriteTextureSamples(args[3]!, sampled);
+      result += `textureLod(${tex}, ${uv}, ${lod})`;
+    } else if (fnName === "textureSample" && args.length >= 3) {
+      const uv = rewriteTextureSamples(args[2]!, sampled);
+      result += `texture(${tex}, ${uv})`;
+    } else {
+      result += source.slice(match.index, i);
+    }
+    cursor = i;
+    callRe.lastIndex = i;
+  }
+  result += source.slice(cursor);
+  return result;
+}
+
 /** Identifiers illegal as GLSL ES 3.00 names — WGSL authors use them freely. */
 const GLSL_RESERVED_IDENTIFIERS = [
   "sample",
@@ -193,6 +253,9 @@ function convertWgslFragmentToGlslUncached(
   const symbols = new Map<string, ScalarOrVectorType>();
   symbols.set("vUv", "vec2");
   symbols.set("vNormal", "vec3");
+  symbols.set("vScreenUv", "vec2");
+  symbols.set("vWorldPos", "vec3");
+  symbols.set("vViewDir", "vec3");
   const functionReturns = new Map<string, ScalarOrVectorType>();
 
   let out = source.replace(/\r/g, "");
@@ -212,16 +275,10 @@ function convertWgslFragmentToGlslUncached(
   out = out.replace(/\bin\.uv\b/g, "vUv");
   out = out.replace(/\bin\.normal\b/g, "vNormal");
   out = out.replace(/\batan2\s*\(/g, "atan(");
-  // WGSL textureSample(tex, sampler, uv) → GLSL texture(tex, uv). Every
-  // texture sampled becomes a sampler2D uniform below (an item's named maps).
+  // WGSL textureSample / textureSampleLevel → GLSL texture / textureLod.
+  // Every texture sampled becomes a sampler2D uniform below.
   const sampled = new Set<string>();
-  out = out.replace(
-    /\btextureSample\s*\(\s*([A-Za-z_]\w*)\s*,\s*[A-Za-z_]\w*\s*,\s*([^)]+)\)/g,
-    (_m, tex: string, uv: string) => {
-      sampled.add(tex);
-      return `texture(${tex}, ${uv.trim()})`;
-    },
-  );
+  out = rewriteTextureSamples(out, sampled);
   // GLSL ES 3 reserved identifiers (e.g. `let sample = …`) — rename after
   // textureSample rewrite so `textureSample` / `uSampler` stay intact.
   out = renameGlslReservedIdentifiers(out);
@@ -259,6 +316,19 @@ function convertWgslFragmentToGlslUncached(
     },
   );
 
+  const usesScreenUv = /\bvScreenUv\b/.test(out);
+  const usesWorldPos = /\bvWorldPos\b/.test(out);
+  const usesViewDir = /\bvViewDir\b/.test(out);
+  const usesSceneColor = /\buSceneColor\b/.test(out);
+  if (
+    options.includeObjectInputs === false &&
+    (usesScreenUv || usesWorldPos || usesViewDir || usesSceneColor)
+  ) {
+    throw new Error(
+      "Object-only inputs (vScreenUv, vWorldPos, vViewDir, uSceneColor) are only supported by createObject shaders.",
+    );
+  }
+
   const fsMain = extractFsMainBody(out);
   if (!fsMain) {
     throw new Error("Unable to locate fsMain in WGSL fragment shader.");
@@ -268,12 +338,16 @@ function convertWgslFragmentToGlslUncached(
     /\breturn\s+([^;]+);/g,
     (_m, expr: string) => `outColor = ${expr};\n  return;`,
   );
-  out = `${out.slice(0, fsMain.fnStart)}void main() {${mainBody}\n}${out.slice(fsMain.fnEnd)}`;
+  const screenUvInit = usesScreenUv
+    ? "\n  vScreenUv = vec2(gl_FragCoord.x * uViewport.z, 1.0 - gl_FragCoord.y * uViewport.w);"
+    : "";
+  out = `${out.slice(0, fsMain.fnStart)}void main() {${screenUvInit}${mainBody}\n}${out.slice(fsMain.fnEnd)}`;
 
   const samplers: string[] = [];
   if (/\buTexture\b/.test(out)) samplers.push("uniform sampler2D uTexture;");
   if (/\buEnvMap\b/.test(out)) samplers.push("uniform sampler2D uEnvMap;");
   if (/\buMaskMap\b/.test(out)) samplers.push("uniform sampler2D uMaskMap;");
+  if (usesSceneColor) samplers.push("uniform sampler2D uSceneColor;");
   for (const tex of [...sampled].sort()) {
     const declaration = `uniform sampler2D ${tex};`;
     if (!samplers.includes(declaration) && !new RegExp(`\\bsampler2D\\s+${tex}\\b`).test(out)) samplers.push(declaration);
@@ -291,9 +365,13 @@ function convertWgslFragmentToGlslUncached(
     "precision highp float;",
     options.includeUv ? "in vec2 vUv;" : "",
     options.includeNormal ? "in vec3 vNormal;" : "",
+    usesWorldPos ? "in vec3 vWorldPos;" : "",
+    usesViewDir ? "in vec3 vViewDir;" : "",
     "uniform vec4 uUni[4];",
+    usesScreenUv ? "uniform vec4 uViewport;" : "",
     ...samplers,
     "out vec4 outColor;",
+    usesScreenUv ? "vec2 vScreenUv;" : "",
     "",
     ...helpers,
   ]
@@ -311,7 +389,7 @@ export function convertWgslFragmentToGlsl(
   source: string,
   options: WgslCompatOptions = {},
 ) {
-  const key = `${options.includeUv ? 1 : 0}${options.includeNormal ? 1 : 0}\u0000${source}`;
+  const key = `${options.includeUv ? 1 : 0}${options.includeNormal ? 1 : 0}${options.includeObjectInputs === false ? 0 : 1}\u0000${source}`;
   const cached = conversionCache.get(key);
   if (cached !== undefined) return cached;
   const result = convertWgslFragmentToGlslUncached(source, options);

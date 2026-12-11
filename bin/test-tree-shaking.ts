@@ -49,8 +49,10 @@ const fixtures: Fixture[] = [
   { name: "scene", symbols: ["createScene"], gpu: true, budget: 21000 },
   { name: "scene+unused-rig", code: 'import {createScene} from "shooosh"; import * as unusedRig from "shooosh/rig"; globalThis.__fixture = [createScene];', gpu: true, sameSizeAs: "scene", budget: 21000 },
   { name: "item", symbols: ["createItem"], budget: 8700 },
+  { name: "object", symbols: ["createObject"], budget: 9000 },
+  { name: "object+engine", symbols: ["createObject", "initEngine"], gpu: true, renderer: "createGpuObjectRenderer", budget: 11500 },
   { name: "dom", dom: true, gpu: true, budget: 19500 },
-  { name: "combined", symbols: ["createScene"], dom: true, gpu: true, budget: 33000 },
+  { name: "combined", symbols: ["createScene"], dom: true, gpu: true, budget: 33500 },
   ...[
     ["gradient-run", "gradient.ts", "run", 21000],
     ["physics-3d", "physics-3d.ts", "run", 26000],
@@ -69,7 +71,7 @@ const fixtures: Fixture[] = [
     ["fabric-barrel", "index.ts", "runFabricSheen", 24000],
   ].map(([name, file, symbol, budget]) => ({ name: String(name), budget: Number(budget), example: true,
     code: `import {${symbol}} from ${JSON.stringify(resolve(root, "examples", String(file)))}; globalThis.__fixture = [${symbol}];` })),
-  { name: "global", code: `import ${JSON.stringify(resolve(root, "dist/shooosh.min.js"))};`, budget: 48000 },
+  { name: "global", code: `import ${JSON.stringify(resolve(root, "dist/shooosh.min.js"))};`, budget: 51000 },
 ]
 type Chunk = { name: string; code: string; imports: string[]; entry: boolean }
 function staticImports(code: string) {

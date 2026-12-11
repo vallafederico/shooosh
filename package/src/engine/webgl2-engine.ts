@@ -23,6 +23,7 @@ import {
 } from "./engine-utils";
 import { createSettleLoop } from "./settle-loop";
 import { getDefaultEngine, setDefaultEngine } from "./engine";
+import { runWithGlSceneColor } from "./gl-scene-color";
 import type {
   ClearColor,
   EngineFrame,
@@ -33,6 +34,16 @@ import type {
   WebGl2RenderTarget,
   WebGLEngine,
 } from "./engine";
+
+type WebGl2SceneColorTarget = {
+  texture: WebGLTexture;
+  framebuffer: WebGLFramebuffer;
+  resolveFramebuffer: WebGLFramebuffer | null;
+  resolveRenderbuffer: WebGLRenderbuffer | null;
+  width: number;
+  height: number;
+  destroy: () => void;
+};
 
 export function createWebGl2Engine(
   canvas: HTMLCanvasElement,
@@ -56,6 +67,7 @@ export function createWebGl2Engine(
   const halfFloatExt = gl.getExtension("EXT_color_buffer_half_float");
   const floatExt = gl.getExtension("EXT_color_buffer_float");
   let useHalfFloatTarget = Boolean(halfFloatExt || floatExt);
+  const defaultFboSamples = (gl.getParameter(gl.SAMPLES) as number) || 0;
 
   const baseClearColor = resolveClearColor(options.clearColor);
   gl.clearColor(baseClearColor.r * baseClearColor.a, baseClearColor.g * baseClearColor.a, baseClearColor.b * baseClearColor.a, baseClearColor.a);
@@ -65,6 +77,7 @@ export function createWebGl2Engine(
   let sceneTarget: WebGl2RenderTarget | null = null;
   /** The overlay stage (`onRender(…, { overlay: true })`), when post runs. */
   let overlayTarget: WebGl2RenderTarget | null = null;
+  let sceneColorTarget: WebGl2SceneColorTarget | null = null;
 
   const createRenderTarget = (width: number, height: number): WebGl2RenderTarget => {
     const texture = gl.createTexture();
@@ -150,6 +163,40 @@ export function createWebGl2Engine(
     return target;
   };
 
+  const createSceneColorTarget = (width: number, height: number): WebGl2SceneColorTarget => {
+    const texture = gl.createTexture();
+    const framebuffer = gl.createFramebuffer();
+    if (!texture || !framebuffer) {
+      throw new Error("Failed to create WebGL scene-color target.");
+    }
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    const target: WebGl2SceneColorTarget = {
+      texture,
+      framebuffer,
+      resolveFramebuffer: null,
+      resolveRenderbuffer: null,
+      width,
+      height,
+      destroy() {
+        gl.deleteTexture(texture);
+        gl.deleteFramebuffer(framebuffer);
+        if (target.resolveFramebuffer) gl.deleteFramebuffer(target.resolveFramebuffer);
+        if (target.resolveRenderbuffer) gl.deleteRenderbuffer(target.resolveRenderbuffer);
+      },
+    };
+    return target;
+  };
+
   const ensureSceneTarget = () => {
     sceneTarget = ensureSizedTarget(canvas, sceneTarget, createRenderTarget);
     return sceneTarget;
@@ -158,6 +205,68 @@ export function createWebGl2Engine(
   const ensureOverlayTarget = () => {
     overlayTarget = ensureSizedTarget(canvas, overlayTarget, createRenderTarget);
     return overlayTarget;
+  };
+
+  const ensureSceneColorTarget = () => {
+    sceneColorTarget = ensureSizedTarget(canvas, sceneColorTarget, createSceneColorTarget);
+    return sceneColorTarget;
+  };
+
+  const captureSceneColor = (
+    target: WebGl2SceneColorTarget,
+    scene: WebGl2RenderTarget | null,
+  ) => {
+    const w = target.width;
+    const h = target.height;
+    const sourceFbo = scene ? scene.framebuffer : null;
+    const srcW = sourceFbo === null ? Math.max(1, gl.drawingBufferWidth || w) : w;
+    const srcH = sourceFbo === null ? Math.max(1, gl.drawingBufferHeight || h) : h;
+    // Primitives only enable SCISSOR_TEST transiently for their own draw, so
+    // leaving it disabled across the blit does not clobber engine state.
+    gl.disable(gl.SCISSOR_TEST);
+    let captured = false;
+    if (sourceFbo === null && defaultFboSamples > 0) {
+      if (!target.resolveFramebuffer || !target.resolveRenderbuffer) {
+        const resolveFbo = gl.createFramebuffer();
+        const resolveRbo = gl.createRenderbuffer();
+        if (resolveFbo && resolveRbo) {
+          gl.bindRenderbuffer(gl.RENDERBUFFER, resolveRbo);
+          gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, srcW, srcH);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, resolveFbo);
+          gl.framebufferRenderbuffer(
+            gl.FRAMEBUFFER,
+            gl.COLOR_ATTACHMENT0,
+            gl.RENDERBUFFER,
+            resolveRbo,
+          );
+          gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+          target.resolveFramebuffer = resolveFbo;
+          target.resolveRenderbuffer = resolveRbo;
+        }
+      }
+      if (target.resolveFramebuffer) {
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.resolveFramebuffer);
+        gl.blitFramebuffer(0, 0, srcW, srcH, 0, 0, srcW, srcH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, target.resolveFramebuffer);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.framebuffer);
+        gl.blitFramebuffer(0, 0, srcW, srcH, 0, h, w, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        captured = true;
+      }
+    } else {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, sourceFbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.framebuffer);
+      gl.blitFramebuffer(0, 0, srcW, srcH, 0, h, w, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      captured = true;
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sourceFbo);
+    if (captured) {
+      gl.bindTexture(gl.TEXTURE_2D, target.texture);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
+    gl.viewport(0, 0, canvas.width, canvas.height);
   };
 
   const subscribers = createSubscriberRegistry<RenderCallback, PostRenderCallback>(
@@ -176,6 +285,8 @@ export function createWebGl2Engine(
       sceneTarget = null;
       overlayTarget?.destroy();
       overlayTarget = null;
+      sceneColorTarget?.destroy();
+      sceneColorTarget = null;
     }
 
     gl.viewport(0, 0, canvas.width, canvas.height);
@@ -190,10 +301,13 @@ export function createWebGl2Engine(
 
   const renderAt = (now: number, delta: number) => {
     const hasPost = subscribers.hasPostSubscribers();
+    const hasTransparent = subscribers.hasTransparentSubscribers();
+    const hasTransmission = subscribers.hasTransmissionSubscribers();
     const scene = hasPost ? ensureSceneTarget() : null;
     // With post, overlay subscribers get their own target for the chain to
     // composite; without, they draw last into the same framebuffer.
-    const overlay = scene && subscribers.hasOverlaySubscribers() ? ensureOverlayTarget() : null;
+    const hasOverlay = subscribers.hasOverlaySubscribers();
+    const overlay = scene && hasOverlay ? ensureOverlayTarget() : null;
     if (scene) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, scene.framebuffer);
     } else {
@@ -203,6 +317,7 @@ export function createWebGl2Engine(
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
     gl.clearColor(clearColor.r * clearColor.a, clearColor.g * clearColor.a, clearColor.b * clearColor.a, clearColor.a);
     gl.clearDepth(1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -218,24 +333,41 @@ export function createWebGl2Engine(
       delta,
       backend: "webgl2",
     };
-    const runStage = (stage: "scene" | "overlay" | undefined) =>
-      subscribers.getSortedRenderSubscribers(stage).forEach(({ callback }) => {
+    const runCallbacks = (list: Array<{ callback: RenderCallback }>) => {
+      list.forEach(({ callback }) => {
         try {
           callback(frame);
         } catch (error) {
           console.warn("Render callback failed, skipping subscriber:", error);
         }
       });
-    runStage(overlay ? "scene" : undefined);
+    };
+    const inlineOverlay = !overlay && hasOverlay;
+    runCallbacks(subscribers.getSortedRenderSubscribers(overlay || inlineOverlay ? "scene" : undefined));
+
+    if (hasTransmission) {
+      const sceneColor = ensureSceneColorTarget();
+      captureSceneColor(sceneColor, scene);
+      runWithGlSceneColor(sceneColor.texture, () => {
+        runCallbacks(subscribers.getSortedTransparentSubscribers());
+      });
+    } else if (hasTransparent) {
+      runCallbacks(subscribers.getSortedTransparentSubscribers());
+    }
+
+    if (inlineOverlay) {
+      runCallbacks(subscribers.getSortedRenderSubscribers("overlay"));
+    }
 
     if (overlay) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, overlay.framebuffer);
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.enable(gl.DEPTH_TEST);
+      gl.depthMask(true);
       gl.clearColor(0, 0, 0, 0);
       gl.clearDepth(1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      runStage("overlay");
+      runCallbacks(subscribers.getSortedRenderSubscribers("overlay"));
     }
 
     if (hasPost && scene) {
@@ -304,6 +436,8 @@ export function createWebGl2Engine(
       sceneTarget = null;
       overlayTarget?.destroy();
       overlayTarget = null;
+      sceneColorTarget?.destroy();
+      sceneColorTarget = null;
       subscribers.clear();
       // Release the context instead of waiting for GC — browsers cap live
       // WebGL contexts per page.

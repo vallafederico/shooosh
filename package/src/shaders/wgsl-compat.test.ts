@@ -162,3 +162,56 @@ test("declares a sampler2D for every sampled map, once", () => {
   expect(glsl).toContain("texture(uDepth, st)")
   expect(glsl).not.toContain("uSampler")
 })
+
+test("emits vScreenUv, vWorldPos, vViewDir, uSceneColor, and textureSampleLevel with nested parens", () => {
+  const glsl = convertWgslFragmentToGlsl(
+    `fn fsMain() -> vec4f {
+  let v: vec3f = normalize(vViewDir);
+  let r: vec3f = refract(-v, normalize(vNormal), 1.0 / 1.48);
+  let uv: vec2f = clamp(vScreenUv + r.xy * 0.05, vec2f(0.0), vec2f(1.0));
+  let scene: vec3f = textureSampleLevel(uSceneColor, uSampler, clamp(uv, vec2f(0.01), vec2f(0.99)), 2.5).rgb;
+  let shade: f32 = clamp(vWorldPos.y * 0.5 + 0.5, 0.0, 1.0);
+  return vec4f(scene * shade, 1.0);
+}`,
+    { includeUv: true, includeNormal: true },
+  )
+  expect(glsl).toContain("in vec3 vNormal;")
+  expect(glsl).toContain("in vec3 vWorldPos;")
+  expect(glsl).toContain("in vec3 vViewDir;")
+  expect(glsl).toContain("uniform vec4 uViewport;")
+  expect(glsl).toContain("vec2 vScreenUv;")
+  expect(glsl).toContain("vScreenUv = vec2(gl_FragCoord.x * uViewport.z, 1.0 - gl_FragCoord.y * uViewport.w);")
+  expect(glsl).toContain("uniform sampler2D uSceneColor;")
+  expect(glsl).toContain("textureLod(uSceneColor, clamp(uv, vec2(0.01), vec2(0.99)), 2.5).rgb")
+  expect(glsl).not.toContain("textureSampleLevel")
+  expect(glsl).not.toContain("uSampler")
+})
+
+test("omits object transmission declarations when unused", () => {
+  const glsl = convertWgslFragmentToGlsl(WGSL, { includeUv: true })
+  expect(glsl).not.toContain("vScreenUv")
+  expect(glsl).not.toContain("vWorldPos")
+  expect(glsl).not.toContain("vViewDir")
+  expect(glsl).not.toContain("uViewport")
+  expect(glsl).not.toContain("uSceneColor")
+})
+
+test("rejects object-only inputs when includeObjectInputs is false", () => {
+  const src = `fn fsMain() -> vec4f { return vec4f(vScreenUv, 0.0, 1.0); }`
+  expect(() =>
+    convertWgslFragmentToGlsl(src, { includeUv: true, includeObjectInputs: false }),
+  ).toThrow(/createObject/)
+  // Same source still converts when object inputs are enabled (cache key distinguishes option).
+  expect(
+    convertWgslFragmentToGlsl(src, { includeUv: true, includeObjectInputs: true }),
+  ).toContain("uniform vec4 uViewport;")
+})
+
+test("throws on unbalanced parentheses in textureSampleLevel", () => {
+  expect(() =>
+    convertWgslFragmentToGlsl(
+      `fn fsMain() -> vec4f { return textureSampleLevel(uSceneColor, uSampler, clamp(vScreenUv, vec2f(0.0), vec2f(1.0), 1.0); }`,
+      { includeUv: true },
+    ),
+  ).toThrow(/Unbalanced parentheses/)
+})
